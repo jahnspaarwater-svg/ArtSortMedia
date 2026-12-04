@@ -11,6 +11,7 @@ import com.example.data.AssignmentAction
 import com.example.data.CollectionKind
 import com.example.data.CollectionWithCount
 import com.example.data.DeckViewMode
+import com.example.data.DuplicateGroup
 import com.example.data.EditFilter
 import com.example.data.ExplorerSortOrder
 import com.example.data.FileOperations
@@ -18,15 +19,30 @@ import com.example.data.MediaCollectionEntity
 import com.example.data.MediaFileEntity
 import com.example.data.MediaRepository
 import com.example.data.MediaType
+import com.example.data.MultiTrackEngine
 import com.example.data.SettingsAnchor
 import com.example.data.SettingsRepository
+import com.example.data.SourceRecoveryReport
+import com.example.data.StorageBreakdown
+import com.example.data.StudioClip
+import com.example.data.StudioProject
 import com.example.data.SwipeBindingEntity
 import com.example.data.SwipeDeckDatabase
 import com.example.data.SwipeDirection
+import com.example.data.TrackType
+import com.example.data.WorkspaceToolsEngine
 import com.example.media.AudioPlaybackState
 import com.example.media.AudioPlayerController
+import com.example.ui.components.FloatingButtonDraft
+import com.example.ui.components.PlaylistToCopiesOptions
+import com.example.ui.screens.AudioTrimOptions
 import com.example.ui.screens.ClipboardState
+import com.example.ui.screens.ExplorerTab
 import com.example.ui.screens.FileManagerUiState
+import com.example.ui.screens.PendingFileConflict
+import com.example.ui.screens.PropertiesInspectorState
+import com.example.ui.screens.VideoTrimOptions
+import com.example.ui.screens.ZipBrowserState
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -46,7 +62,8 @@ enum class HybridContext {
     IMAGE,
     VIDEO,
     AUDIO,
-    DECK // Optional 4x Parallel Tinder Sortier-Deck
+    DECK, // Optional 4x Parallel Tinder Sortier-Deck
+    STUDIO // Multi-Spur Studio Timeline (Video/Bild/Audio/Text)
 }
 
 data class PendingFirstAssign(
@@ -193,8 +210,44 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     private val workspaceRoot: File = FileOperations.workspaceRoot(application)
-    private val _fmState = MutableStateFlow(FileManagerUiState(rootDir = workspaceRoot, currentDir = workspaceRoot))
+    private val _fmState = MutableStateFlow(
+        FileManagerUiState(
+            rootDir = workspaceRoot,
+            currentDir = workspaceRoot,
+            secondaryDir = File(workspaceRoot, "Playlists").apply { mkdirs() }
+        )
+    )
     val fmState: StateFlow<FileManagerUiState> = _fmState.asStateFlow()
+
+    // Multi-Spur Studio State + Undo/Redo stacks
+    private val _studioProject = MutableStateFlow(StudioProject())
+    val studioProject: StateFlow<StudioProject> = _studioProject.asStateFlow()
+    private val studioUndoStack = ArrayDeque<StudioProject>()
+    private val studioRedoStack = ArrayDeque<StudioProject>()
+    private val _studioHistoryFlags = MutableStateFlow(false to false)
+    val studioHistoryFlags: StateFlow<Pair<Boolean, Boolean>> = _studioHistoryFlags.asStateFlow()
+    private val _studioExporting = MutableStateFlow(false)
+    val studioExporting: StateFlow<Boolean> = _studioExporting.asStateFlow()
+
+    // Active report dialog for Automatic Missing-Source Repair & Playlist-to-Copies
+    private val _recoveryReport = MutableStateFlow<SourceRecoveryReport?>(null)
+    val recoveryReport: StateFlow<SourceRecoveryReport?> = _recoveryReport.asStateFlow()
+
+    // Obsidian-style Markdown Workspace Multi-Tab State
+    private val _mdOpenTabIds = MutableStateFlow<List<Long>>(emptyList())
+    val mdOpenTabIds: StateFlow<List<Long>> = _mdOpenTabIds.asStateFlow()
+    private val _mdActiveTabId = MutableStateFlow<Long?>(null)
+    val mdActiveTabId: StateFlow<Long?> = _mdActiveTabId.asStateFlow()
+
+    // Explorer Power Tools: Storage Breakdown + SHA-256 Duplicate Finder
+    private val _toolsDialogOpen = MutableStateFlow(false)
+    val toolsDialogOpen: StateFlow<Boolean> = _toolsDialogOpen.asStateFlow()
+    private val _toolsLoading = MutableStateFlow(false)
+    val toolsLoading: StateFlow<Boolean> = _toolsLoading.asStateFlow()
+    private val _storageBreakdown = MutableStateFlow<StorageBreakdown?>(null)
+    val storageBreakdown: StateFlow<StorageBreakdown?> = _storageBreakdown.asStateFlow()
+    private val _duplicateGroups = MutableStateFlow<List<DuplicateGroup>>(emptyList())
+    val duplicateGroups: StateFlow<List<DuplicateGroup>> = _duplicateGroups.asStateFlow()
 
     private val dbSnapshotFlow = combine(
         repository.allFiles,
@@ -270,6 +323,10 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         viewModelScope.launch {
             repository.initializeWorkspace()
             refreshFileManager()
+            val loadedStudio = withContext(Dispatchers.IO) {
+                MultiTrackEngine.loadLatestProject(workspaceRoot)
+            }
+            _studioProject.value = loadedStudio
         }
         // Keep AudioPlayerController queue synced with live Audio library
         viewModelScope.launch {
@@ -387,6 +444,26 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                     barsVisible = true
                 )
             }
+            "STUDIO" -> {
+                audioPlayer.pauseIfPlaying()
+                stageFlow.update {
+                    it.copy(
+                        context = HybridContext.STUDIO,
+                        level = 0,
+                        videoPlaying = false,
+                        slideshowRunning = false,
+                        textOverlayOpen = false,
+                        textListOpen = false,
+                        textEditorOpen = false,
+                        audioEditorOpen = false,
+                        settingsOpen = false,
+                        playlistManagerOpen = false,
+                        listSelectedIds = emptySet(),
+                        barsVisible = true
+                    )
+                }
+            }
+            "MD" -> openMarkdownWorkspace()
             "FILES" -> openFileManager()
             "SETTINGS" -> openSettings(SettingsAnchor.TOP)
         }
@@ -502,7 +579,7 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     fun openEditorForCurrent() {
         val st = stageFlow.value
         when {
-            st.textOverlayOpen -> stageFlow.update { it.copy(textEditorOpen = true) }
+            st.textOverlayOpen -> openTextEditor()
             st.context == HybridContext.AUDIO -> openAudioEditor()
             st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO -> {
                 stageFlow.update { it.copy(level = 2, slideshowRunning = false, videoPlaying = false) }
@@ -639,8 +716,118 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openTextEditor() {
-        if (uiState.value.currentText != null) {
-            stageFlow.update { it.copy(textOverlayOpen = true, textEditorOpen = true) }
+        val current = uiState.value.currentText ?: uiState.value.texts.firstOrNull()
+        if (current != null) {
+            _mdOpenTabIds.update { existing -> if (current.id in existing) existing else existing + current.id }
+            _mdActiveTabId.value = current.id
+        }
+        stageFlow.update { it.copy(textEditorOpen = true, settingsOpen = false, playlistManagerOpen = false) }
+    }
+
+    fun openMarkdownWorkspace() {
+        val texts = uiState.value.texts
+        if (_mdOpenTabIds.value.isEmpty() && texts.isNotEmpty()) {
+            val seed = uiState.value.currentText ?: texts.first()
+            _mdOpenTabIds.value = listOf(seed.id)
+            _mdActiveTabId.value = seed.id
+        } else if (_mdActiveTabId.value == null && _mdOpenTabIds.value.isNotEmpty()) {
+            _mdActiveTabId.value = _mdOpenTabIds.value.first()
+        }
+        stageFlow.update {
+            it.copy(
+                textEditorOpen = true,
+                settingsOpen = false,
+                playlistManagerOpen = false,
+                audioEditorOpen = false
+            )
+        }
+    }
+
+    fun openFileInMdWorkspace(file: MediaFileEntity) {
+        _mdOpenTabIds.update { ids -> if (file.id in ids) ids else ids + file.id }
+        _mdActiveTabId.value = file.id
+        stageFlow.update {
+            it.copy(
+                textEditorOpen = true,
+                settingsOpen = false,
+                playlistManagerOpen = false
+            )
+        }
+    }
+
+    fun openDiskFileInMdWorkspace(file: File) {
+        viewModelScope.launch {
+            file.parentFile?.let { repository.scanDirectoryIntoLibrary(it) }
+            val uriStr = Uri.fromFile(file).toString()
+            val all = repository.allFiles.first()
+            val existing = all.firstOrNull { it.uriString == uriStr }
+            if (existing != null) {
+                openFileInMdWorkspace(existing)
+            } else {
+                // Non-standard text file (e.g. .m3u / .json / .csv) -> read & create/sync in library
+                val raw = withContext(Dispatchers.IO) { runCatching { file.readText() }.getOrDefault("") }
+                val newId = repository.createLocalTextFile(file.name, raw, file.parentFile?.name ?: "Texte")
+                val refreshed = repository.allFiles.first().firstOrNull { it.id == newId }
+                if (refreshed != null) {
+                    openFileInMdWorkspace(refreshed)
+                } else {
+                    showStatus("Konnte „${file.name}“ nicht im MD-Editor öffnen")
+                }
+            }
+        }
+    }
+
+    fun selectMdTab(fileId: Long) {
+        _mdActiveTabId.value = fileId
+    }
+
+    fun closeMdTab(fileId: Long) {
+        val nextIds = _mdOpenTabIds.value.filterNot { it == fileId }
+        _mdOpenTabIds.value = nextIds
+        if (_mdActiveTabId.value == fileId) {
+            _mdActiveTabId.value = nextIds.lastOrNull()
+        }
+    }
+
+    fun saveMdTabContent(fileId: Long, content: String) {
+        val target = uiState.value.texts.firstOrNull { it.id == fileId } ?: return
+        viewModelScope.launch {
+            repository.updateTextDocument(target, content)
+            showStatus("Gespeichert: ${target.name}")
+            refreshFileManager()
+        }
+    }
+
+    fun createMdNoteInWorkspace(title: String) {
+        val clean = title.trim()
+        if (clean.isEmpty()) return
+        val fileName = if (clean.contains('.')) clean else "$clean.md"
+        val stem = fileName.substringBeforeLast('.')
+        viewModelScope.launch {
+            val newId = repository.createLocalTextFile(
+                fileName = fileName,
+                content = "# $stem\n\n- [ ] Erste Aufgabe\n",
+                folderName = "Texte"
+            )
+            _mdOpenTabIds.update { ids -> if (newId in ids) ids else ids + newId }
+            _mdActiveTabId.value = newId
+            stageFlow.update { it.copy(textEditorOpen = true) }
+            refreshFileManager()
+            showStatus("Notiz „$fileName“ erstellt")
+        }
+    }
+
+    fun openOrCreateWikiLink(title: String) {
+        val clean = title.trim()
+        if (clean.isEmpty()) return
+        val existing = uiState.value.texts.firstOrNull { file ->
+            file.name.equals(clean, ignoreCase = true) ||
+                file.name.substringBeforeLast('.').equals(clean, ignoreCase = true)
+        }
+        if (existing != null) {
+            openFileInMdWorkspace(existing)
+        } else {
+            createMdNoteInWorkspace(clean)
         }
     }
 
@@ -849,6 +1036,16 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         updateSettings { it.copy(switcherOffsetX = x, switcherOffsetY = y) }
     }
 
+    fun resetAllFloatingButtonPositions() {
+        viewModelScope.launch {
+            uiState.value.collections.forEach { item ->
+                repository.updateCollectionOffset(item.collection.id, 0f, 0f)
+            }
+            updateSettings { it.copy(switcherOffsetX = 0f, switcherOffsetY = 0f) }
+            showStatus("Alle Floating-Button-Positionen zurückgesetzt")
+        }
+    }
+
     // =========================================================================
     // NON-DESTRUCTIVE EDITORS (Image / Audio / Video / Text)
     // =========================================================================
@@ -868,11 +1065,18 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveTrimmedAudioCopy(startMs: Long, endMs: Long) {
+    fun saveTrimmedAudioCopy(options: AudioTrimOptions) {
         val track = uiState.value.currentAudio ?: return
         stageFlow.update { it.copy(isEditorSaving = true) }
         viewModelScope.launch {
-            val res = repository.saveTrimmedAudioCopy(track, startMs, endMs)
+            val res = repository.saveTrimmedAudioCopy(
+                source = track,
+                startMs = options.startMs,
+                endMs = options.endMs,
+                fadeInMs = options.fadeInMs,
+                fadeOutMs = options.fadeOutMs,
+                gain = options.gain
+            )
             stageFlow.update { it.copy(isEditorSaving = false, audioEditorOpen = false) }
             res.onSuccess { saved ->
                 showStatus("Audio-Kopie gespeichert: ${saved.name}")
@@ -883,11 +1087,16 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun saveTrimmedVideoCopy(startMs: Long, endMs: Long) {
+    fun saveTrimmedVideoCopy(options: VideoTrimOptions) {
         val video = uiState.value.currentVideo ?: return
         stageFlow.update { it.copy(isEditorSaving = true) }
         viewModelScope.launch {
-            val res = repository.saveTrimmedVideoCopy(video, startMs, endMs)
+            val res = repository.saveTrimmedVideoCopy(
+                source = video,
+                startMs = options.startMs,
+                endMs = options.endMs,
+                muteOutput = options.muteOutput
+            )
             stageFlow.update { it.copy(isEditorSaving = false, level = 0) }
             res.onSuccess { saved ->
                 showStatus("Video-Kopie gespeichert: ${saved.name}")
@@ -909,38 +1118,564 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     // =========================================================================
-    // FULL FILE MANAGER ("Vollmanager wie CX")
+    // FULL FILE MANAGER ("CX Pro" + Cumulative Selection + Tabs + Dashboard + Split)
     // =========================================================================
+
+    private fun isSecondaryActive(): Boolean = settings.value.fmSplitScreen && _fmState.value.activePane == 1
+    private fun activeFmDir(): File = if (isSecondaryActive()) _fmState.value.secondaryDir else _fmState.value.currentDir
+    private fun activeFmSelectedFiles(): List<File> {
+        val st = _fmState.value
+        val paths = if (isSecondaryActive()) st.secondarySelectedPaths else st.selectedPaths
+        return paths.map { File(it) }.filter { it.exists() }
+    }
 
     fun refreshFileManager() {
         viewModelScope.launch {
             val cur = _fmState.value
             val s = settings.value
-            val entries = FileOperations.listEntries(
-                dir = cur.currentDir,
+            val useDeep = cur.deepSearch ||
+                cur.minSizeBytes > 0L ||
+                cur.maxAgeDays > 0 ||
+                cur.typeFilter in setOf("ARCHIVE", "RECENT", "LARGE")
+            val entries = if (useDeep) {
+                FileOperations.deepSearchEntries(
+                    searchRoot = cur.currentDir,
+                    sortMode = s.fmSortMode,
+                    descending = s.fmSortDescending,
+                    showHidden = s.fmShowHidden,
+                    query = cur.searchQuery,
+                    typeFilter = cur.typeFilter,
+                    minSizeBytes = cur.minSizeBytes,
+                    maxAgeDays = cur.maxAgeDays
+                )
+            } else {
+                FileOperations.listEntries(
+                    dir = cur.currentDir,
+                    sortMode = s.fmSortMode,
+                    descending = s.fmSortDescending,
+                    showHidden = s.fmShowHidden,
+                    query = cur.searchQuery,
+                    foldersFirst = s.fmFoldersFirst,
+                    typeFilter = cur.typeFilter
+                )
+            }
+            val secEntries = FileOperations.listEntries(
+                dir = cur.secondaryDir,
                 sortMode = s.fmSortMode,
                 descending = s.fmSortDescending,
                 showHidden = s.fmShowHidden,
-                query = cur.searchQuery
+                query = cur.searchQuery,
+                foldersFirst = s.fmFoldersFirst,
+                typeFilter = cur.typeFilter
             )
-            _fmState.update { it.copy(entries = entries) }
+            val summary = if (cur.showDashboard) {
+                FileOperations.computeDashboardSummary(workspaceRoot)
+            } else cur.dashboardSummary
+            _fmState.update { it.copy(entries = entries, secondaryEntries = secEntries, dashboardSummary = summary) }
         }
     }
 
-    fun fmNavigateTo(dir: File) {
+    fun fmSetActivePane(pane: Int) {
+        _fmState.update { it.copy(activePane = pane.coerceIn(0, 1)) }
+    }
+
+    fun fmNavigateToInPane(pane: Int, dir: File, pushHistory: Boolean = true) {
         if (!dir.exists()) dir.mkdirs()
-        _fmState.update { it.copy(currentDir = dir, selectedPaths = emptySet()) }
+        _fmState.update { st ->
+            if (pane == 1) {
+                st.copy(
+                    secondaryDir = dir,
+                    lastAnchorPathB = null,
+                    prevAnchorPathB = null,
+                    activePane = 1
+                )
+            } else {
+                val tabs = st.tabs.toMutableList()
+                val idx = st.activeTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+                if (tabs.isNotEmpty()) {
+                    val curTab = tabs[idx]
+                    val nextBack = if (pushHistory && !curTab.showDashboard && curTab.dir.absolutePath != dir.absolutePath) {
+                        (curTab.backStack + curTab.dir).takeLast(24)
+                    } else curTab.backStack
+                    val nextFwd = if (pushHistory) emptyList() else curTab.forwardStack
+                    tabs[idx] = curTab.copy(
+                        dir = dir,
+                        backStack = nextBack,
+                        forwardStack = nextFwd,
+                        showDashboard = false
+                    )
+                }
+                // Cross-folder selection basket is preserved! Only reset folder-local anchors.
+                st.copy(
+                    currentDir = dir,
+                    tabs = tabs,
+                    showDashboard = false,
+                    lastAnchorPathA = null,
+                    prevAnchorPathA = null,
+                    activePane = 0,
+                    deepSearch = if (pushHistory && st.typeFilter in setOf("ARCHIVE", "RECENT", "LARGE")) false else st.deepSearch,
+                    typeFilter = if (pushHistory && st.typeFilter in setOf("ARCHIVE", "RECENT", "LARGE")) "ALL" else st.typeFilter
+                )
+            }
+        }
         refreshFileManager()
     }
 
-    fun fmNavigateUp() {
-        val cur = _fmState.value.currentDir
+    fun fmNavigateUpInPane(pane: Int) {
+        val cur = if (pane == 1) _fmState.value.secondaryDir else _fmState.value.currentDir
         val parent = cur.parentFile
-        if (parent != null && parent.absolutePath.startsWith(workspaceRoot.absolutePath)) {
-            fmNavigateTo(parent)
-        } else {
-            fmNavigateTo(workspaceRoot)
+        val target = if (parent != null && parent.absolutePath.startsWith(workspaceRoot.absolutePath)) parent else workspaceRoot
+        fmNavigateToInPane(pane, target, pushHistory = true)
+    }
+
+    // --- Explorer Tabs & Browser-Style History ---
+
+    fun fmHistoryBack() {
+        var navigated = false
+        _fmState.update { st ->
+            val tabs = st.tabs.toMutableList()
+            val idx = st.activeTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+            val curTab = tabs.getOrNull(idx) ?: return@update st
+            if (curTab.backStack.isEmpty()) return@update st
+            val prevDir = curTab.backStack.last()
+            val newBack = curTab.backStack.dropLast(1)
+            val newFwd = (curTab.forwardStack + curTab.dir).takeLast(24)
+            tabs[idx] = curTab.copy(dir = prevDir, backStack = newBack, forwardStack = newFwd, showDashboard = false)
+            navigated = true
+            st.copy(
+                currentDir = prevDir,
+                tabs = tabs,
+                showDashboard = false,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null
+            )
         }
+        if (navigated) refreshFileManager()
+    }
+
+    fun fmHistoryForward() {
+        var navigated = false
+        _fmState.update { st ->
+            val tabs = st.tabs.toMutableList()
+            val idx = st.activeTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+            val curTab = tabs.getOrNull(idx) ?: return@update st
+            if (curTab.forwardStack.isEmpty()) return@update st
+            val nextDir = curTab.forwardStack.last()
+            val newFwd = curTab.forwardStack.dropLast(1)
+            val newBack = (curTab.backStack + curTab.dir).takeLast(24)
+            tabs[idx] = curTab.copy(dir = nextDir, backStack = newBack, forwardStack = newFwd, showDashboard = false)
+            navigated = true
+            st.copy(
+                currentDir = nextDir,
+                tabs = tabs,
+                showDashboard = false,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null
+            )
+        }
+        if (navigated) refreshFileManager()
+    }
+
+    fun fmNewTab(openDashboard: Boolean = true) {
+        _fmState.update { st ->
+            val newTab = ExplorerTab(dir = workspaceRoot, showDashboard = openDashboard)
+            val nextTabs = st.tabs + newTab
+            st.copy(
+                tabs = nextTabs,
+                activeTabIndex = nextTabs.lastIndex,
+                currentDir = workspaceRoot,
+                showDashboard = openDashboard,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null
+            )
+        }
+        refreshFileManager()
+    }
+
+    fun fmSelectTab(index: Int) {
+        _fmState.update { st ->
+            val targetIdx = index.coerceIn(0, (st.tabs.size - 1).coerceAtLeast(0))
+            val tab = st.tabs.getOrNull(targetIdx) ?: return@update st
+            st.copy(
+                activeTabIndex = targetIdx,
+                currentDir = tab.dir,
+                showDashboard = tab.showDashboard,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null,
+                activePane = 0
+            )
+        }
+        refreshFileManager()
+    }
+
+    fun fmCloseTab(index: Int) {
+        _fmState.update { st ->
+            if (st.tabs.size <= 1) return@update st
+            val nextTabs = st.tabs.filterIndexed { i, _ -> i != index }
+            val nextIdx = (if (st.activeTabIndex >= index) st.activeTabIndex - 1 else st.activeTabIndex)
+                .coerceIn(0, nextTabs.lastIndex)
+            val tab = nextTabs[nextIdx]
+            st.copy(
+                tabs = nextTabs,
+                activeTabIndex = nextIdx,
+                currentDir = tab.dir,
+                showDashboard = tab.showDashboard,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null
+            )
+        }
+        refreshFileManager()
+    }
+
+    // --- CX Start Dashboard ---
+
+    fun fmToggleDashboard(show: Boolean) {
+        _fmState.update { st ->
+            val tabs = st.tabs.toMutableList()
+            val idx = st.activeTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+            if (tabs.isNotEmpty()) {
+                tabs[idx] = tabs[idx].copy(showDashboard = show)
+            }
+            st.copy(showDashboard = show, tabs = tabs, activePane = 0)
+        }
+        refreshFileManager()
+    }
+
+    fun fmOpenDashboardCategory(categoryKey: String) {
+        _fmState.update { st ->
+            val tabs = st.tabs.toMutableList()
+            val idx = st.activeTabIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+            if (tabs.isNotEmpty()) {
+                tabs[idx] = tabs[idx].copy(dir = workspaceRoot, showDashboard = false)
+            }
+            st.copy(
+                currentDir = workspaceRoot,
+                tabs = tabs,
+                showDashboard = false,
+                deepSearch = true,
+                typeFilter = categoryKey,
+                minSizeBytes = 0L,
+                maxAgeDays = 0,
+                searchQuery = "",
+                activePane = 0
+            )
+        }
+        refreshFileManager()
+    }
+
+    // --- Cumulative CX Multi-Block Selection, Long-Press Range, Drag-Select, Invert, Same-Type ---
+
+    fun fmToggleSelectInPane(pane: Int, path: String) {
+        _fmState.update { st ->
+            if (pane == 1) {
+                val removing = path in st.secondarySelectedPaths
+                val next = if (removing) st.secondarySelectedPaths - path else st.secondarySelectedPaths + path
+                st.copy(
+                    secondarySelectedPaths = next,
+                    prevAnchorPathB = if (!removing && st.lastAnchorPathB != path) st.lastAnchorPathB else st.prevAnchorPathB,
+                    lastAnchorPathB = if (!removing) path else st.lastAnchorPathB,
+                    activePane = 1
+                )
+            } else {
+                val removing = path in st.selectedPaths
+                val next = if (removing) st.selectedPaths - path else st.selectedPaths + path
+                st.copy(
+                    selectedPaths = next,
+                    prevAnchorPathA = if (!removing && st.lastAnchorPathA != path) st.lastAnchorPathA else st.prevAnchorPathA,
+                    lastAnchorPathA = if (!removing) path else st.lastAnchorPathA,
+                    activePane = 0
+                )
+            }
+        }
+    }
+
+    /**
+     * CX-style cumulative Range Fill:
+     * Fills ONLY between the two most recently marked anchors [prevAnchor..lastAnchor],
+     * keeping all previously marked blocks untouched without merging gaps!
+     */
+    fun fmSelectRange() {
+        val sec = isSecondaryActive()
+        var addedCount = 0
+        var totalCount = 0
+        _fmState.update { st ->
+            val currentSel = if (sec) st.secondarySelectedPaths else st.selectedPaths
+            val entries = if (sec) st.secondaryEntries else st.entries
+            val ordered = entries.map { it.file.absolutePath }
+            val a1 = if (sec) st.prevAnchorPathB else st.prevAnchorPathA
+            val a2 = if (sec) st.lastAnchorPathB else st.lastAnchorPathA
+
+            val idx1 = a1?.let { ordered.indexOf(it) } ?: -1
+            val idx2 = a2?.let { ordered.indexOf(it) } ?: -1
+
+            val (startIdx, endIdx) = when {
+                idx1 >= 0 && idx2 >= 0 -> minOf(idx1, idx2) to maxOf(idx1, idx2)
+                else -> {
+                    // Fallback: last 2 selected items visible in this folder
+                    val vis = ordered.mapIndexedNotNull { idx, p -> if (p in currentSel) idx else null }
+                    if (vis.size < 2) return@update st
+                    val lastTwo = vis.takeLast(2)
+                    lastTwo[0] to lastTwo[1]
+                }
+            }
+            val block = ordered.subList(startIdx, endIdx + 1).toSet()
+            val merged = currentSel + block
+            addedCount = merged.size - currentSel.size
+            totalCount = merged.size
+            if (sec) st.copy(secondarySelectedPaths = merged)
+            else st.copy(selectedPaths = merged)
+        }
+        if (totalCount > 0) {
+            showStatus(if (addedCount > 0) "Bereich +$addedCount ergänzt (Gesamt: $totalCount)" else "Bereich bereits markiert (Gesamt: $totalCount)")
+        }
+    }
+
+    /**
+     * CX Power Shortcut: When already in selection mode, long-pressing another item immediately
+     * fills the range from [lastAnchor] to [targetPath] cumulatively without resetting prior blocks.
+     */
+    fun fmLongPressRangeTo(pane: Int, targetPath: String) {
+        var addedCount = 0
+        var totalCount = 0
+        _fmState.update { st ->
+            val isSec = pane == 1
+            val currentSel = if (isSec) st.secondarySelectedPaths else st.selectedPaths
+            val entries = if (isSec) st.secondaryEntries else st.entries
+            val lastAnchor = if (isSec) st.lastAnchorPathB else st.lastAnchorPathA
+
+            if (currentSel.isEmpty() || lastAnchor == null || lastAnchor == targetPath) {
+                val next = currentSel + targetPath
+                totalCount = next.size
+                return@update if (isSec) {
+                    st.copy(secondarySelectedPaths = next, prevAnchorPathB = lastAnchor, lastAnchorPathB = targetPath, activePane = 1)
+                } else {
+                    st.copy(selectedPaths = next, prevAnchorPathA = lastAnchor, lastAnchorPathA = targetPath, activePane = 0)
+                }
+            }
+
+            val ordered = entries.map { it.file.absolutePath }
+            val i1 = ordered.indexOf(lastAnchor)
+            val i2 = ordered.indexOf(targetPath)
+            val block = if (i1 >= 0 && i2 >= 0) {
+                ordered.subList(minOf(i1, i2), maxOf(i1, i2) + 1).toSet()
+            } else {
+                setOf(targetPath)
+            }
+            val merged = currentSel + block
+            addedCount = merged.size - currentSel.size
+            totalCount = merged.size
+            if (isSec) {
+                st.copy(secondarySelectedPaths = merged, prevAnchorPathB = lastAnchor, lastAnchorPathB = targetPath, activePane = 1)
+            } else {
+                st.copy(selectedPaths = merged, prevAnchorPathA = lastAnchor, lastAnchorPathA = targetPath, activePane = 0)
+            }
+        }
+        if (addedCount > 1) {
+            showStatus("Schnellbereich +$addedCount markiert (Gesamt: $totalCount)")
+        }
+    }
+
+    fun fmSetPathSelectedInPane(pane: Int, path: String, selected: Boolean) {
+        _fmState.update { st ->
+            if (pane == 1) {
+                val next = if (selected) st.secondarySelectedPaths + path else st.secondarySelectedPaths - path
+                st.copy(
+                    secondarySelectedPaths = next,
+                    lastAnchorPathB = if (selected) path else st.lastAnchorPathB,
+                    activePane = 1
+                )
+            } else {
+                val next = if (selected) st.selectedPaths + path else st.selectedPaths - path
+                st.copy(
+                    selectedPaths = next,
+                    lastAnchorPathA = if (selected) path else st.lastAnchorPathA,
+                    activePane = 0
+                )
+            }
+        }
+    }
+
+    fun fmToggleDragSelect() {
+        _fmState.update { it.copy(dragSelectActive = !it.dragSelectActive) }
+    }
+
+    fun fmInvertSelection() {
+        val sec = isSecondaryActive()
+        var count = 0
+        _fmState.update { st ->
+            val currentSel = if (sec) st.secondarySelectedPaths else st.selectedPaths
+            val entries = if (sec) st.secondaryEntries else st.entries
+            val folderPaths = entries.map { it.file.absolutePath }.toSet()
+            val outsideFolder = currentSel - folderPaths
+            val invertedInside = folderPaths.filter { it !in currentSel }.toSet()
+            val next = outsideFolder + invertedInside
+            count = next.size
+            if (sec) st.copy(secondarySelectedPaths = next) else st.copy(selectedPaths = next)
+        }
+        showStatus("Auswahl umgekehrt ($count markiert)")
+    }
+
+    fun fmSelectSameType() {
+        val sec = isSecondaryActive()
+        var added = 0
+        var total = 0
+        _fmState.update { st ->
+            val currentSel = if (sec) st.secondarySelectedPaths else st.selectedPaths
+            val entries = if (sec) st.secondaryEntries else st.entries
+            val selectedExts = currentSel.mapNotNull { p ->
+                val f = File(p)
+                if (f.isDirectory) "__DIR__" else f.extension.lowercase().ifBlank { null }
+            }.toSet()
+            if (selectedExts.isEmpty()) return@update st
+            val matches = entries.filter { entry ->
+                val key = if (entry.isDir) "__DIR__" else entry.file.extension.lowercase()
+                key in selectedExts
+            }.map { it.file.absolutePath }.toSet()
+            val merged = currentSel + matches
+            added = merged.size - currentSel.size
+            total = merged.size
+            if (sec) st.copy(secondarySelectedPaths = merged) else st.copy(selectedPaths = merged)
+        }
+        showStatus("Gleicher Typ +$added markiert (Gesamt: $total)")
+    }
+
+    // --- Conflict-Safe Transfers (Split Pane + Clipboard Paste) ---
+
+    private fun startTransferWithConflictCheck(
+        sources: List<File>,
+        destDir: File,
+        isMove: Boolean,
+        clearClipboardAfter: Boolean
+    ) {
+        if (sources.isEmpty()) return
+        val conflicts = FileOperations.findTransferConflicts(sources, destDir, isMove)
+        if (conflicts.isEmpty()) {
+            executeTransferImmediate(sources, destDir, isMove, emptyMap(), clearClipboardAfter)
+        } else {
+            _fmState.update {
+                it.copy(
+                    pendingConflict = PendingFileConflict(
+                        sources = sources,
+                        destDir = destDir,
+                        isMove = isMove,
+                        clearClipboardAfter = clearClipboardAfter,
+                        conflicts = conflicts,
+                        currentIndex = 0,
+                        decisions = emptyMap()
+                    )
+                )
+            }
+        }
+    }
+
+    fun fmResolveConflict(policy: FileOperations.FileConflictPolicy, applyToAll: Boolean) {
+        val pending = _fmState.value.pendingConflict ?: return
+        val nextDecisions = pending.decisions.toMutableMap()
+        if (applyToAll) {
+            for (i in pending.currentIndex until pending.conflicts.size) {
+                nextDecisions[pending.conflicts[i].first.absolutePath] = policy
+            }
+            _fmState.update { it.copy(pendingConflict = null) }
+            executeTransferImmediate(pending.sources, pending.destDir, pending.isMove, nextDecisions, pending.clearClipboardAfter)
+        } else {
+            val currentSrc = pending.conflicts[pending.currentIndex].first
+            nextDecisions[currentSrc.absolutePath] = policy
+            val nextIdx = pending.currentIndex + 1
+            if (nextIdx >= pending.conflicts.size) {
+                _fmState.update { it.copy(pendingConflict = null) }
+                executeTransferImmediate(pending.sources, pending.destDir, pending.isMove, nextDecisions, pending.clearClipboardAfter)
+            } else {
+                _fmState.update {
+                    it.copy(pendingConflict = pending.copy(currentIndex = nextIdx, decisions = nextDecisions))
+                }
+            }
+        }
+    }
+
+    fun fmCancelConflict() {
+        _fmState.update { it.copy(pendingConflict = null) }
+        showStatus("Übertragung abgebrochen")
+    }
+
+    private fun executeTransferImmediate(
+        sources: List<File>,
+        destDir: File,
+        isMove: Boolean,
+        decisions: Map<String, FileOperations.FileConflictPolicy>,
+        clearClipboardAfter: Boolean
+    ) {
+        viewModelScope.launch {
+            val res = FileOperations.executeTransferWithPolicies(
+                sources = sources,
+                destDir = destDir,
+                isMove = isMove,
+                policies = decisions
+            )
+            if (isMove) repository.syncDeletedFilesFromDisk(sources)
+            repository.scanDirectoryIntoLibrary(destDir)
+            _fmState.update { st ->
+                st.copy(
+                    clipboard = if (clearClipboardAfter) ClipboardState() else st.clipboard,
+                    selectedPaths = emptySet(),
+                    secondarySelectedPaths = emptySet(),
+                    lastAnchorPathA = null,
+                    prevAnchorPathA = null,
+                    lastAnchorPathB = null,
+                    prevAnchorPathB = null,
+                    dragSelectActive = false
+                )
+            }
+            refreshFileManager()
+            showStatus("${res.message} → ${destDir.name}/")
+        }
+    }
+
+    fun fmCopyAcrossPanes() {
+        val st = _fmState.value
+        val files = activeFmSelectedFiles()
+        if (files.isEmpty()) return
+        val targetDir = if (st.activePane == 1) st.currentDir else st.secondaryDir
+        startTransferWithConflictCheck(files, targetDir, isMove = false, clearClipboardAfter = false)
+    }
+
+    fun fmMoveAcrossPanes() {
+        val st = _fmState.value
+        val files = activeFmSelectedFiles()
+        if (files.isEmpty()) return
+        val targetDir = if (st.activePane == 1) st.currentDir else st.secondaryDir
+        startTransferWithConflictCheck(files, targetDir, isMove = true, clearClipboardAfter = false)
+    }
+
+    fun fmSwapPanes() {
+        _fmState.update { st ->
+            st.copy(
+                currentDir = st.secondaryDir,
+                secondaryDir = st.currentDir,
+                lastAnchorPathA = null,
+                prevAnchorPathA = null,
+                lastAnchorPathB = null,
+                prevAnchorPathB = null
+            )
+        }
+        refreshFileManager()
+        showStatus("Split-Ordner getauscht")
+    }
+
+    fun fmSyncOtherPane() {
+        _fmState.update { st ->
+            if (st.activePane == 1) st.copy(currentDir = st.secondaryDir)
+            else st.copy(secondaryDir = st.currentDir)
+        }
+        refreshFileManager()
+        showStatus("Beide Fenster auf gleichen Ordner gesetzt")
+    }
+
+    fun fmNavigateTo(dir: File) {
+        fmNavigateToInPane(if (isSecondaryActive()) 1 else 0, dir, pushHistory = true)
+    }
+
+    fun fmNavigateUp() {
+        fmNavigateUpInPane(if (isSecondaryActive()) 1 else 0)
     }
 
     fun fmSetSearch(q: String) {
@@ -948,47 +1683,115 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         refreshFileManager()
     }
 
-    fun fmToggleSelect(path: String) {
-        _fmState.update { st ->
-            val next = if (path in st.selectedPaths) st.selectedPaths - path else st.selectedPaths + path
-            st.copy(selectedPaths = next)
+    fun fmSetTypeFilter(filter: String) {
+        _fmState.update { it.copy(typeFilter = filter) }
+        refreshFileManager()
+    }
+
+    fun fmToggleDeepSearch() {
+        _fmState.update { it.copy(deepSearch = !it.deepSearch) }
+        refreshFileManager()
+    }
+
+    fun fmSetMinSizeBytes(bytes: Long) {
+        _fmState.update { it.copy(minSizeBytes = bytes, deepSearch = if (bytes > 0L) true else it.deepSearch) }
+        refreshFileManager()
+    }
+
+    fun fmSetMaxAgeDays(days: Int) {
+        _fmState.update { it.copy(maxAgeDays = days, deepSearch = if (days > 0) true else it.deepSearch) }
+        refreshFileManager()
+    }
+
+    fun fmResetSearchFilters() {
+        _fmState.update {
+            it.copy(searchQuery = "", typeFilter = "ALL", deepSearch = false, minSizeBytes = 0L, maxAgeDays = 0)
         }
+        refreshFileManager()
+    }
+
+    fun fmToggleBookmarkCurrentDir() {
+        val curPath = activeFmDir().absolutePath
+        val existing = settings.value.fmBookmarksCsv.split("|").map { it.trim() }.filter { it.isNotBlank() }.toMutableList()
+        val added = if (curPath in existing) {
+            existing.remove(curPath)
+            false
+        } else {
+            existing.add(curPath)
+            true
+        }
+        updateSettings { it.copy(fmBookmarksCsv = existing.joinToString("|")) }
+        showStatus(if (added) "Ordner als Lesezeichen angepinnt" else "Lesezeichen entfernt")
+    }
+
+    fun fmToggleSelect(path: String) {
+        fmToggleSelectInPane(if (isSecondaryActive()) 1 else 0, path)
     }
 
     fun fmSelectAll() {
+        val sec = isSecondaryActive()
         _fmState.update { st ->
-            val allPaths = st.entries.map { it.file.absolutePath }.toSet()
-            val next = if (st.selectedPaths.size == allPaths.size) emptySet() else allPaths
-            st.copy(selectedPaths = next)
-        }
-    }
-
-    fun fmSelectRange() {
-        _fmState.update { st ->
-            if (st.selectedPaths.size < 2) return@update st
-            val ordered = st.entries.map { it.file.absolutePath }
-            val indices = ordered.mapIndexedNotNull { idx, p -> if (p in st.selectedPaths) idx else null }
-            if (indices.size < 2) return@update st
-            val rangePaths = ordered.subList(indices.first(), indices.last() + 1).toSet()
-            st.copy(selectedPaths = st.selectedPaths + rangePaths)
+            if (sec) {
+                val allInDir = st.secondaryEntries.map { it.file.absolutePath }.toSet()
+                val allAlreadySelected = allInDir.isNotEmpty() && allInDir.all { it in st.secondarySelectedPaths }
+                val next = if (allAlreadySelected) st.secondarySelectedPaths - allInDir else st.secondarySelectedPaths + allInDir
+                st.copy(secondarySelectedPaths = next)
+            } else {
+                val allInDir = st.entries.map { it.file.absolutePath }.toSet()
+                val allAlreadySelected = allInDir.isNotEmpty() && allInDir.all { it in st.selectedPaths }
+                val next = if (allAlreadySelected) st.selectedPaths - allInDir else st.selectedPaths + allInDir
+                st.copy(selectedPaths = next)
+            }
         }
     }
 
     fun fmClearSelection() {
-        _fmState.update { it.copy(selectedPaths = emptySet()) }
+        _fmState.update {
+            it.copy(
+                selectedPaths = emptySet(),
+                secondarySelectedPaths = emptySet(),
+                lastAnchorPathA = null,
+                prevAnchorPathA = null,
+                lastAnchorPathB = null,
+                prevAnchorPathB = null,
+                dragSelectActive = false
+            )
+        }
     }
 
     fun fmCopySelected() {
-        val files = _fmState.value.entries.filter { it.file.absolutePath in _fmState.value.selectedPaths }.map { it.file }
+        val files = activeFmSelectedFiles()
         if (files.isEmpty()) return
-        _fmState.update { it.copy(clipboard = ClipboardState(files, isCut = false), selectedPaths = emptySet()) }
+        _fmState.update {
+            it.copy(
+                clipboard = ClipboardState(files, isCut = false),
+                selectedPaths = emptySet(),
+                secondarySelectedPaths = emptySet(),
+                lastAnchorPathA = null,
+                prevAnchorPathA = null,
+                lastAnchorPathB = null,
+                prevAnchorPathB = null,
+                dragSelectActive = false
+            )
+        }
         showStatus("${files.size} zum Kopieren gemerkt")
     }
 
     fun fmCutSelected() {
-        val files = _fmState.value.entries.filter { it.file.absolutePath in _fmState.value.selectedPaths }.map { it.file }
+        val files = activeFmSelectedFiles()
         if (files.isEmpty()) return
-        _fmState.update { it.copy(clipboard = ClipboardState(files, isCut = true), selectedPaths = emptySet()) }
+        _fmState.update {
+            it.copy(
+                clipboard = ClipboardState(files, isCut = true),
+                selectedPaths = emptySet(),
+                secondarySelectedPaths = emptySet(),
+                lastAnchorPathA = null,
+                prevAnchorPathA = null,
+                lastAnchorPathB = null,
+                prevAnchorPathB = null,
+                dragSelectActive = false
+            )
+        }
         showStatus("${files.size} zum Verschieben gemerkt")
     }
 
@@ -998,27 +1801,175 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun fmPasteHere() {
         val cb = _fmState.value.clipboard
-        val dest = _fmState.value.currentDir
+        val dest = activeFmDir()
         if (cb.files.isEmpty()) return
+        startTransferWithConflictCheck(cb.files, dest, isMove = cb.isCut, clearClipboardAfter = true)
+    }
+
+    // --- ZIP Archive Browser (Open ZIP like a folder + Selective Extract) ---
+
+    fun fmOpenZipBrowser(zipFile: File) {
+        _fmState.update {
+            it.copy(zipBrowser = ZipBrowserState(zipFile = zipFile, isLoading = true))
+        }
         viewModelScope.launch {
-            val res = if (cb.isCut) {
-                FileOperations.moveFiles(cb.files, dest)
-            } else {
-                FileOperations.copyFiles(cb.files, dest)
+            val res = WorkspaceToolsEngine.listZipEntries(zipFile)
+            res.onSuccess { list ->
+                _fmState.update { st ->
+                    st.copy(
+                        zipBrowser = st.zipBrowser?.copy(
+                            entries = list,
+                            isLoading = false,
+                            error = null
+                        )
+                    )
+                }
+            }.onFailure { err ->
+                _fmState.update { st ->
+                    st.copy(
+                        zipBrowser = st.zipBrowser?.copy(
+                            isLoading = false,
+                            error = err.message ?: "ZIP konnte nicht gelesen werden"
+                        )
+                    )
+                }
             }
-            _fmState.update { it.copy(clipboard = ClipboardState()) }
-            repository.scanDirectoryIntoLibrary(dest)
+        }
+    }
+
+    fun fmZipBrowserNavigate(prefix: String) {
+        _fmState.update { st ->
+            st.copy(zipBrowser = st.zipBrowser?.copy(currentPrefix = prefix))
+        }
+    }
+
+    fun fmZipBrowserToggleSelect(entryName: String) {
+        _fmState.update { st ->
+            val zb = st.zipBrowser ?: return@update st
+            val next = if (entryName in zb.selectedEntries) zb.selectedEntries - entryName else zb.selectedEntries + entryName
+            st.copy(zipBrowser = zb.copy(selectedEntries = next))
+        }
+    }
+
+    fun fmZipBrowserSelectAllInPrefix(visibleNames: Set<String>) {
+        _fmState.update { st ->
+            val zb = st.zipBrowser ?: return@update st
+            val allSelected = visibleNames.isNotEmpty() && visibleNames.all { it in zb.selectedEntries }
+            val next = if (allSelected) zb.selectedEntries - visibleNames else zb.selectedEntries + visibleNames
+            st.copy(zipBrowser = zb.copy(selectedEntries = next))
+        }
+    }
+
+    fun fmZipBrowserExtractSelected() {
+        val zb = _fmState.value.zipBrowser ?: return
+        if (zb.selectedEntries.isEmpty()) return
+        val targetDir = zb.zipFile.parentFile ?: activeFmDir()
+        viewModelScope.launch {
+            val res = WorkspaceToolsEngine.extractSelectedZipEntries(zb.zipFile, zb.selectedEntries, targetDir)
+            res.onSuccess { (outDir, count) ->
+                repository.scanDirectoryIntoLibrary(outDir)
+                _fmState.update { it.copy(zipBrowser = null) }
+                refreshFileManager()
+                showStatus("Selektiv entpackt: $count Dateien → ${outDir.name}/")
+            }.onFailure { err ->
+                showStatus("Entpacken fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun fmZipBrowserExtractAll() {
+        val zb = _fmState.value.zipBrowser ?: return
+        _fmState.update { it.copy(zipBrowser = null) }
+        fmUnzipFile(zb.zipFile)
+    }
+
+    fun fmCloseZipBrowser() {
+        _fmState.update { it.copy(zipBrowser = null) }
+    }
+
+    // --- Properties & Media Inspector + MD5/SHA-256 Checksum ---
+
+    fun fmOpenPropertiesInspector(files: List<File> = activeFmSelectedFiles()) {
+        val targets = files.ifEmpty { listOf(activeFmDir()) }
+        _fmState.update { it.copy(propertiesInspector = PropertiesInspectorState(isLoading = true)) }
+        viewModelScope.launch {
+            val info = WorkspaceToolsEngine.inspectFiles(targets, workspaceRoot)
+            _fmState.update {
+                it.copy(propertiesInspector = PropertiesInspectorState(info = info, isLoading = false))
+            }
+        }
+    }
+
+    fun fmComputeInspectorChecksums() {
+        val cur = _fmState.value.propertiesInspector ?: return
+        val file = cur.info?.files?.singleOrNull()?.takeIf { it.isFile } ?: return
+        _fmState.update {
+            it.copy(propertiesInspector = cur.copy(isComputingHash = true))
+        }
+        viewModelScope.launch {
+            val (md5, sha256) = WorkspaceToolsEngine.computeChecksums(file)
+            _fmState.update { st ->
+                val p = st.propertiesInspector ?: return@update st
+                st.copy(
+                    propertiesInspector = p.copy(
+                        info = p.info?.copy(md5 = md5, sha256 = sha256),
+                        isComputingHash = false
+                    )
+                )
+            }
+        }
+    }
+
+    fun fmClosePropertiesInspector() {
+        _fmState.update { it.copy(propertiesInspector = null) }
+    }
+
+    fun fmDeleteSelected() {
+        val files = activeFmSelectedFiles()
+        if (files.isEmpty()) return
+        val inTrash = activeFmDir().name == ".Trash"
+        val useTrash = settings.value.fmUseTrash && !inTrash
+        viewModelScope.launch {
+            val res = if (useTrash) {
+                FileOperations.moveToTrash(getApplication(), files)
+            } else {
+                FileOperations.deleteFiles(files)
+            }
+            repository.syncDeletedFilesFromDisk(files)
+            _fmState.update {
+                it.copy(
+                    selectedPaths = emptySet(),
+                    secondarySelectedPaths = emptySet(),
+                    lastAnchorPathA = null,
+                    prevAnchorPathA = null,
+                    lastAnchorPathB = null,
+                    prevAnchorPathB = null,
+                    dragSelectActive = false
+                )
+            }
             refreshFileManager()
             showStatus(res.message)
         }
     }
 
-    fun fmDeleteSelected() {
+    fun fmRestoreSelectedFromTrash() {
         val files = _fmState.value.entries.filter { it.file.absolutePath in _fmState.value.selectedPaths }.map { it.file }
         if (files.isEmpty()) return
         viewModelScope.launch {
-            val res = FileOperations.deleteFiles(files)
-            repository.syncDeletedFilesFromDisk(files)
+            val res = FileOperations.restoreFromTrash(getApplication(), files)
+            repository.scanDirectoryIntoLibrary(workspaceRoot)
+            listOf("Bilder", "Videos", "Audio", "Texte", "Playlists").forEach { sub ->
+                repository.scanDirectoryIntoLibrary(File(workspaceRoot, sub))
+            }
+            _fmState.update { it.copy(selectedPaths = emptySet()) }
+            refreshFileManager()
+            showStatus(res.message)
+        }
+    }
+
+    fun fmEmptyTrash() {
+        viewModelScope.launch {
+            val res = FileOperations.emptyTrash(getApplication())
             _fmState.update { it.copy(selectedPaths = emptySet()) }
             refreshFileManager()
             showStatus(res.message)
@@ -1040,9 +1991,28 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun fmCreateFolder(name: String) {
+    fun fmBatchRenameSelected(prefix: String, findText: String, replaceText: String, addNumbering: Boolean) {
+        val files = activeFmSelectedFiles()
+        val targetDir = activeFmDir()
+        if (files.size < 2) return
         viewModelScope.launch {
-            val res = FileOperations.createFolder(_fmState.value.currentDir, name)
+            val res = FileOperations.batchRenameFiles(files, prefix, findText, replaceText, addNumbering)
+            repository.syncDeletedFilesFromDisk(files)
+            repository.scanDirectoryIntoLibrary(targetDir)
+            if (isSecondaryActive()) {
+                _fmState.update { it.copy(secondarySelectedPaths = emptySet()) }
+            } else {
+                _fmState.update { it.copy(selectedPaths = emptySet()) }
+            }
+            refreshFileManager()
+            showStatus(res.message)
+        }
+    }
+
+    fun fmCreateFolder(name: String) {
+        val targetDir = activeFmDir()
+        viewModelScope.launch {
+            val res = FileOperations.createFolder(targetDir, name)
             res.onSuccess {
                 refreshFileManager()
                 showStatus("Ordner „${it.name}“ erstellt")
@@ -1052,7 +2022,156 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun fmCreateNewFile(name: String, extension: String, content: String, openAfter: Boolean) {
+        val targetDir = activeFmDir()
+        viewModelScope.launch {
+            val res = FileOperations.createNewFile(targetDir, name, extension, content)
+            res.onSuccess { created ->
+                repository.scanDirectoryIntoLibrary(targetDir)
+                refreshFileManager()
+                showStatus("Datei „${created.name}“ erstellt")
+                if (openAfter) {
+                    fmOpenFile(created)
+                }
+            }.onFailure {
+                showStatus(it.message ?: "Datei konnte nicht erstellt werden")
+            }
+        }
+    }
+
+    fun fmConvertM3uToCopies(m3uFile: File, opts: PlaylistToCopiesOptions) {
+        viewModelScope.launch {
+            val destDir = FileOperations.playlistFolderFor(getApplication(), opts.targetFolderName)
+            val report = repository.convertM3uToCopies(
+                m3uFile = m3uFile,
+                destDir = destDir,
+                addTrackNumbers = opts.addTrackNumbers,
+                duplicatePolicy = opts.duplicatePolicy,
+                autoRepairMissing = opts.autoRepairMissing,
+                m3uRelative = settings.value.m3uRelative
+            )
+            refreshFileManager()
+            _recoveryReport.value = report
+        }
+    }
+
+    fun convertPlaylistCollectionToCopies(collection: MediaCollectionEntity, opts: PlaylistToCopiesOptions) {
+        val members = uiState.value.filesByCollectionId[collection.id].orEmpty()
+        viewModelScope.launch {
+            val destDir = FileOperations.playlistFolderFor(getApplication(), opts.targetFolderName)
+            val report = repository.convertCollectionToCopies(
+                collection = collection,
+                members = members,
+                destDir = destDir,
+                addTrackNumbers = opts.addTrackNumbers,
+                duplicatePolicy = opts.duplicatePolicy,
+                autoRepairMissing = opts.autoRepairMissing,
+                switchPlaylistToCopyMode = opts.switchPlaylistToCopyMode
+            )
+            refreshFileManager()
+            _recoveryReport.value = report
+        }
+    }
+
+    fun fmRepairM3uFile(m3uFile: File) {
+        viewModelScope.launch {
+            val report = repository.repairM3uFile(m3uFile, settings.value.m3uRelative)
+            refreshFileManager()
+            _recoveryReport.value = report
+        }
+    }
+
+    fun runGlobalAutoSourceRepair() {
+        viewModelScope.launch {
+            val report = repository.repairAllSources(settings.value.m3uRelative)
+            refreshFileManager()
+            _recoveryReport.value = report
+        }
+    }
+
+    fun dismissRecoveryReport() {
+        _recoveryReport.value = null
+    }
+
+    fun openFolderInExplorer(dir: File) {
+        openFileManager()
+        fmNavigateTo(dir)
+    }
+
+    // =========================================================================
+    // EXPLORER POWER TOOLS: ZIP PACK/UNPACK + STORAGE ANALYZER + DUPLICATES
+    // =========================================================================
+
+    fun fmZipSelected(archiveName: String) {
+        val selected = activeFmSelectedFiles()
+        val destDir = activeFmDir()
+        if (selected.isEmpty()) return
+        viewModelScope.launch {
+            val res = WorkspaceToolsEngine.zipFiles(selected, destDir, archiveName)
+            if (isSecondaryActive()) {
+                _fmState.update { it.copy(secondarySelectedPaths = emptySet()) }
+            } else {
+                _fmState.update { it.copy(selectedPaths = emptySet()) }
+            }
+            refreshFileManager()
+            res.onSuccess { zip ->
+                showStatus("ZIP erstellt: ${zip.name}")
+            }.onFailure { err ->
+                showStatus("ZIP fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun fmUnzipFile(zipFile: File) {
+        val parent = zipFile.parentFile ?: _fmState.value.currentDir
+        viewModelScope.launch {
+            val res = WorkspaceToolsEngine.unzipArchive(zipFile, parent)
+            res.onSuccess { (outDir, count) ->
+                repository.scanDirectoryIntoLibrary(outDir)
+                refreshFileManager()
+                showStatus("Entpackt: $count Dateien → ${outDir.name}/")
+            }.onFailure { err ->
+                showStatus("Entpacken fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun openStorageAndDuplicatesTool() {
+        _toolsDialogOpen.value = true
+        refreshStorageAndDuplicatesTool()
+    }
+
+    fun refreshStorageAndDuplicatesTool() {
+        viewModelScope.launch {
+            _toolsLoading.value = true
+            val breakdown = WorkspaceToolsEngine.analyzeStorage(workspaceRoot)
+            val dupes = WorkspaceToolsEngine.findDuplicates(workspaceRoot)
+            _storageBreakdown.value = breakdown
+            _duplicateGroups.value = dupes
+            _toolsLoading.value = false
+        }
+    }
+
+    fun closeStorageAndDuplicatesTool() {
+        _toolsDialogOpen.value = false
+    }
+
+    fun fmMoveDuplicatesToTrash(files: List<File>) {
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            val res = FileOperations.moveToTrash(getApplication(), files)
+            repository.syncDeletedFilesFromDisk(files)
+            refreshFileManager()
+            refreshStorageAndDuplicatesTool()
+            showStatus(res.message)
+        }
+    }
+
     fun fmOpenFile(file: File) {
+        if (file.isFile && file.extension.equals("zip", ignoreCase = true)) {
+            fmOpenZipBrowser(file)
+            return
+        }
         viewModelScope.launch {
             file.parentFile?.let { repository.scanDirectoryIntoLibrary(it) }
             val uriStr = Uri.fromFile(file).toString()
@@ -1177,6 +2296,49 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun saveFloatingButtonDraft(draft: FloatingButtonDraft) {
+        viewModelScope.launch {
+            val bakedKey = draft.customImageCrop?.let { crop ->
+                repository.bakeCustomButtonIcon(
+                    sourceUriString = crop.sourceUriString,
+                    scale = crop.scale,
+                    panXFraction = crop.panXFraction,
+                    panYFraction = crop.panYFraction
+                )
+            }
+            val finalIconKey = bakedKey ?: draft.iconKey
+
+            val existing = draft.existingId?.let { id ->
+                uiState.value.collections.firstOrNull { it.collection.id == id }?.collection
+            }
+            if (existing != null) {
+                repository.updateCollection(
+                    existing.copy(
+                        name = draft.name,
+                        kind = draft.kind,
+                        colorHex = draft.colorHex,
+                        iconKey = finalIconKey,
+                        assignmentAction = draft.assignmentAction,
+                        isPinnedFloating = draft.isPinnedFloating
+                    )
+                )
+                refreshFileManager()
+                showStatus("Button „${draft.name}“ gespeichert")
+            } else {
+                repository.createCollection(
+                    name = draft.name,
+                    kind = draft.kind,
+                    colorHex = draft.colorHex,
+                    iconKey = finalIconKey,
+                    isPinnedFloating = draft.isPinnedFloating,
+                    assignmentAction = draft.assignmentAction
+                )
+                refreshFileManager()
+                showStatus("Floating-Button „${draft.name}“ angelegt")
+            }
+        }
+    }
+
     fun createPlaylist(
         name: String,
         kind: CollectionKind,
@@ -1251,10 +2413,162 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                 }
             }
             st.level > 0 -> { stageFlow.update { it.copy(level = it.level - 1) }; true }
-            st.context == HybridContext.DECK || st.context == HybridContext.AUDIO -> {
+            st.context == HybridContext.DECK || st.context == HybridContext.AUDIO || st.context == HybridContext.STUDIO -> {
                 switchToMode("IMAGE"); true
             }
             else -> false
+        }
+    }
+
+    // =========================================================================
+    // MULTI-SPUR STUDIO EDITOR ENGINE (Video + Bild + Audio + Text + Auto-Spur)
+    // =========================================================================
+
+    private fun commitStudioEdit(next: StudioProject) {
+        val prev = _studioProject.value
+        if (prev == next) return
+        studioUndoStack.addLast(prev)
+        if (studioUndoStack.size > 30) studioUndoStack.removeFirst()
+        studioRedoStack.clear()
+        _studioProject.value = next
+        _studioHistoryFlags.value = studioUndoStack.isNotEmpty() to studioRedoStack.isNotEmpty()
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { MultiTrackEngine.saveProjectToDisk(workspaceRoot, next) }
+        }
+    }
+
+    fun studioInsertFile(file: MediaFileEntity, playheadMs: Long): String {
+        val result = MultiTrackEngine.insertFileSmart(_studioProject.value, file, playheadMs)
+        commitStudioEdit(result.project)
+        val extraHint = if (result.createdNewTrack) " (neue Spur erstellt)" else ""
+        showStatus("„${file.name.substringBeforeLast('.')}“ → ${result.targetTrackLabel}$extraHint")
+        return result.insertedClip.id
+    }
+
+    fun studioInsertQuickText(text: String, playheadMs: Long): String {
+        val result = MultiTrackEngine.insertQuickText(_studioProject.value, text, playheadMs)
+        commitStudioEdit(result.project)
+        showStatus("Text-Titel → ${result.targetTrackLabel}")
+        return result.insertedClip.id
+    }
+
+    fun studioAddTrack(type: TrackType) {
+        commitStudioEdit(MultiTrackEngine.addTrack(_studioProject.value, type))
+        showStatus("${type.label}-Spur hinzugefügt")
+    }
+
+    fun studioRemoveTrack(trackId: String) {
+        commitStudioEdit(MultiTrackEngine.removeTrack(_studioProject.value, trackId))
+        showStatus("Spur entfernt")
+    }
+
+    fun studioToggleTrackMute(trackId: String) {
+        commitStudioEdit(MultiTrackEngine.toggleTrackMute(_studioProject.value, trackId))
+    }
+
+    fun studioToggleTrackHidden(trackId: String) {
+        commitStudioEdit(MultiTrackEngine.toggleTrackHidden(_studioProject.value, trackId))
+    }
+
+    fun studioSplitClip(clipId: String, playheadMs: Long) {
+        val updated = MultiTrackEngine.splitClipAt(_studioProject.value, clipId, playheadMs)
+        if (updated != _studioProject.value) {
+            commitStudioEdit(updated)
+            showStatus("Clip am Playhead geteilt")
+        } else {
+            showStatus("Playhead innerhalb des Clips positionieren")
+        }
+    }
+
+    fun studioDuplicateClip(clipId: String): String? {
+        val (updated, newId) = MultiTrackEngine.duplicateClip(_studioProject.value, clipId)
+        if (newId != null) {
+            commitStudioEdit(updated)
+            showStatus("Clip dupliziert")
+        }
+        return newId
+    }
+
+    fun studioDeleteClip(clipId: String) {
+        commitStudioEdit(MultiTrackEngine.deleteClip(_studioProject.value, clipId))
+        showStatus("Clip gelöscht")
+    }
+
+    fun studioMoveClip(clipId: String, newStartMs: Long, targetTrackId: String?) {
+        commitStudioEdit(MultiTrackEngine.moveClip(_studioProject.value, clipId, newStartMs, targetTrackId))
+    }
+
+    fun studioTrimClip(clipId: String, newStartMs: Long, newDurationMs: Long) {
+        commitStudioEdit(MultiTrackEngine.trimClip(_studioProject.value, clipId, newStartMs, newDurationMs))
+    }
+
+    fun studioUpdateClip(updatedClip: StudioClip) {
+        commitStudioEdit(MultiTrackEngine.updateClip(_studioProject.value, updatedClip.id) { updatedClip })
+    }
+
+    fun studioRenameProject(newTitle: String) {
+        commitStudioEdit(_studioProject.value.copy(title = newTitle))
+        showStatus("Projekt umbenannt: „$newTitle“")
+    }
+
+    fun studioUndo() {
+        val prev = studioUndoStack.removeLastOrNull() ?: return
+        studioRedoStack.addLast(_studioProject.value)
+        _studioProject.value = prev
+        _studioHistoryFlags.value = studioUndoStack.isNotEmpty() to studioRedoStack.isNotEmpty()
+        showStatus("Studio: Rückgängig")
+    }
+
+    fun studioRedo() {
+        val next = studioRedoStack.removeLastOrNull() ?: return
+        studioUndoStack.addLast(_studioProject.value)
+        _studioProject.value = next
+        _studioHistoryFlags.value = studioUndoStack.isNotEmpty() to studioRedoStack.isNotEmpty()
+        showStatus("Studio: Wiederholt")
+    }
+
+    fun studioSaveProject() {
+        val proj = _studioProject.value
+        viewModelScope.launch {
+            val savedFile = withContext(Dispatchers.IO) {
+                runCatching { MultiTrackEngine.saveProjectToDisk(workspaceRoot, proj) }.getOrNull()
+            }
+            if (savedFile != null) {
+                refreshFileManager()
+                showStatus("Gespeichert: StudioProjekte/${savedFile.name}")
+            } else {
+                showStatus("Projekt konnte nicht gespeichert werden")
+            }
+        }
+    }
+
+    fun studioExportAudioMix() {
+        val proj = _studioProject.value
+        _studioExporting.value = true
+        viewModelScope.launch {
+            val res = repository.exportStudioAudioMix(proj)
+            _studioExporting.value = false
+            res.onSuccess { saved ->
+                refreshFileManager()
+                showStatus("Audio-Mix exportiert: ${saved.name}")
+            }.onFailure { err ->
+                showStatus(err.message ?: "Audio-Mix fehlgeschlagen")
+            }
+        }
+    }
+
+    fun studioExportCompositeFrame(playheadMs: Long) {
+        val proj = _studioProject.value
+        _studioExporting.value = true
+        viewModelScope.launch {
+            val res = repository.exportStudioCompositeFrame(proj, playheadMs)
+            _studioExporting.value = false
+            res.onSuccess { saved ->
+                refreshFileManager()
+                showStatus("Standbild exportiert: ${saved.name}")
+            }.onFailure { err ->
+                showStatus(err.message ?: "Standbild-Export fehlgeschlagen")
+            }
         }
     }
 
@@ -1420,5 +2734,5 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun consumeStatusMessage() = localPrefs.update { it.copy(statusMessage = null) }
-    private fun showStatus(message: String) = localPrefs.update { it.copy(statusMessage = message) }
+    fun showStatus(message: String) = localPrefs.update { it.copy(statusMessage = message) }
 }

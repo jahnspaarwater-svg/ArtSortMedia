@@ -33,6 +33,9 @@ object FileOperations {
     fun playlistsRoot(context: Context): File =
         File(workspaceRoot(context), "Playlists").apply { mkdirs() }
 
+    fun trashRoot(context: Context): File =
+        File(workspaceRoot(context), ".Trash").apply { mkdirs() }
+
     fun safeFileName(name: String): String =
         name.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "Unbenannt" }
 
@@ -61,12 +64,15 @@ object FileOperations {
         sortMode: Int,
         descending: Boolean,
         showHidden: Boolean,
-        query: String
+        query: String,
+        foldersFirst: Boolean = true,
+        typeFilter: String = "ALL"
     ): List<FsEntry> = withContext(Dispatchers.IO) {
         if (!dir.exists() || !dir.isDirectory) return@withContext emptyList()
         val q = query.trim().lowercase()
+        val isTrashView = dir.name == ".Trash"
         val raw = dir.listFiles().orEmpty()
-            .filter { showHidden || !it.name.startsWith(".") }
+            .filter { isTrashView || showHidden || !it.name.startsWith(".") }
             .filter { q.isEmpty() || it.name.lowercase().contains(q) }
             .map { f ->
                 FsEntry(
@@ -78,6 +84,17 @@ object FileOperations {
                     childCount = if (f.isDirectory) f.listFiles()?.size ?: 0 else 0
                 )
             }
+            .filter { entry ->
+                if (entry.isDir) return@filter true
+                when (typeFilter) {
+                    "IMAGE" -> entry.mediaType == MediaType.IMAGE
+                    "VIDEO" -> entry.mediaType == MediaType.VIDEO
+                    "AUDIO" -> entry.mediaType == MediaType.AUDIO
+                    "TEXT" -> entry.mediaType == MediaType.TEXT
+                    "M3U" -> entry.file.extension.equals("m3u", true) || entry.file.extension.equals("m3u8", true)
+                    else -> true
+                }
+            }
 
         val comparator: Comparator<FsEntry> = when (sortMode) {
             1 -> compareBy<FsEntry> { it.lastModified }
@@ -86,9 +103,13 @@ object FileOperations {
             else -> compareBy<FsEntry> { it.file.name.lowercase() }
         }
         val finalComp = if (descending) comparator.reversed() else comparator
-        val dirs = raw.filter { it.isDir }.sortedWith(finalComp)
-        val files = raw.filter { !it.isDir }.sortedWith(finalComp)
-        dirs + files
+        if (foldersFirst) {
+            val dirs = raw.filter { it.isDir }.sortedWith(finalComp)
+            val files = raw.filter { !it.isDir }.sortedWith(finalComp)
+            dirs + files
+        } else {
+            raw.sortedWith(finalComp)
+        }
     }
 
     fun uniqueTarget(dir: File, originalName: String): File {
@@ -103,6 +124,239 @@ object FileOperations {
             index++
         }
         return candidate
+    }
+
+    enum class FileConflictPolicy {
+        OVERWRITE,
+        RENAME,
+        SKIP
+    }
+
+    data class DashboardSummary(
+        val totalBytes: Long = 0L,
+        val totalFiles: Int = 0,
+        val imageCount: Int = 0,
+        val imageBytes: Long = 0L,
+        val videoCount: Int = 0,
+        val videoBytes: Long = 0L,
+        val audioCount: Int = 0,
+        val audioBytes: Long = 0L,
+        val textCount: Int = 0,
+        val textBytes: Long = 0L,
+        val archiveCount: Int = 0,
+        val archiveBytes: Long = 0L,
+        val playlistCount: Int = 0,
+        val recentCount: Int = 0,
+        val largeCount: Int = 0
+    )
+
+    suspend fun computeDashboardSummary(rootDir: File): DashboardSummary = withContext(Dispatchers.IO) {
+        if (!rootDir.exists()) return@withContext DashboardSummary()
+        val now = System.currentTimeMillis()
+        val sevenDaysMs = 7L * 24L * 60L * 60L * 1000L
+        val largeThreshold = 5L * 1024L * 1024L
+
+        var totalBytes = 0L
+        var totalFiles = 0
+        var imageCount = 0; var imageBytes = 0L
+        var videoCount = 0; var videoBytes = 0L
+        var audioCount = 0; var audioBytes = 0L
+        var textCount = 0; var textBytes = 0L
+        var archiveCount = 0; var archiveBytes = 0L
+        var playlistCount = 0
+        var recentCount = 0
+        var largeCount = 0
+
+        rootDir.walkTopDown()
+            .onEnter { dir -> dir.name != ".Trash" && dir.name != ".icons" }
+            .filter { it.isFile && !it.name.startsWith(".") }
+            .forEach { f ->
+                val len = f.length()
+                val ext = f.extension.lowercase()
+                totalFiles++
+                totalBytes += len
+                if (now - f.lastModified() <= sevenDaysMs) recentCount++
+                if (len >= largeThreshold) largeCount++
+                when {
+                    ext == "zip" || ext == "rar" || ext == "7z" || ext == "tar" || ext == "gz" -> {
+                        archiveCount++; archiveBytes += len
+                    }
+                    ext == "m3u" || ext == "m3u8" -> {
+                        playlistCount++
+                        textCount++; textBytes += len
+                    }
+                    else -> when (classifyFile(f)) {
+                        MediaType.IMAGE -> { imageCount++; imageBytes += len }
+                        MediaType.VIDEO -> { videoCount++; videoBytes += len }
+                        MediaType.AUDIO -> { audioCount++; audioBytes += len }
+                        MediaType.TEXT -> { textCount++; textBytes += len }
+                        null -> Unit
+                    }
+                }
+            }
+
+        DashboardSummary(
+            totalBytes = totalBytes,
+            totalFiles = totalFiles,
+            imageCount = imageCount,
+            imageBytes = imageBytes,
+            videoCount = videoCount,
+            videoBytes = videoBytes,
+            audioCount = audioCount,
+            audioBytes = audioBytes,
+            textCount = textCount,
+            textBytes = textBytes,
+            archiveCount = archiveCount,
+            archiveBytes = archiveBytes,
+            playlistCount = playlistCount,
+            recentCount = recentCount,
+            largeCount = largeCount
+        )
+    }
+
+    /**
+     * Recursive deep search across [searchRoot] with query, type/smart category,
+     * minimum size, and recency filters.
+     */
+    suspend fun deepSearchEntries(
+        searchRoot: File,
+        sortMode: Int,
+        descending: Boolean,
+        showHidden: Boolean,
+        query: String,
+        typeFilter: String = "ALL",
+        minSizeBytes: Long = 0L,
+        maxAgeDays: Int = 0
+    ): List<FsEntry> = withContext(Dispatchers.IO) {
+        if (!searchRoot.exists() || !searchRoot.isDirectory) return@withContext emptyList()
+        val q = query.trim().lowercase()
+        val now = System.currentTimeMillis()
+        val maxAgeMs = if (maxAgeDays > 0) maxAgeDays.toLong() * 24L * 60L * 60L * 1000L else 0L
+        val largeThreshold = 5L * 1024L * 1024L
+        val sevenDaysMs = 7L * 24L * 60L * 60L * 1000L
+
+        val raw = searchRoot.walkTopDown()
+            .onEnter { dir ->
+                dir.absolutePath == searchRoot.absolutePath ||
+                    (dir.name != ".Trash" && dir.name != ".icons" && (showHidden || !dir.name.startsWith(".")))
+            }
+            .filter { it.absolutePath != searchRoot.absolutePath }
+            .filter { showHidden || !it.name.startsWith(".") }
+            .filter { f ->
+                // In smart category views or size/date filters, return files only
+                if (typeFilter != "ALL" || minSizeBytes > 0L || maxAgeDays > 0) f.isFile else true
+            }
+            .filter { q.isEmpty() || it.name.lowercase().contains(q) }
+            .map { f ->
+                FsEntry(
+                    file = f,
+                    isDir = f.isDirectory,
+                    mediaType = if (f.isDirectory) null else classifyFile(f),
+                    sizeBytes = if (f.isDirectory) 0L else f.length(),
+                    lastModified = f.lastModified(),
+                    childCount = if (f.isDirectory) f.listFiles()?.size ?: 0 else 0
+                )
+            }
+            .filter { entry ->
+                if (minSizeBytes > 0L && entry.sizeBytes < minSizeBytes) return@filter false
+                if (maxAgeMs > 0L && (now - entry.lastModified) > maxAgeMs) return@filter false
+                if (entry.isDir) return@filter typeFilter == "ALL"
+                val ext = entry.file.extension.lowercase()
+                when (typeFilter) {
+                    "IMAGE" -> entry.mediaType == MediaType.IMAGE
+                    "VIDEO" -> entry.mediaType == MediaType.VIDEO
+                    "AUDIO" -> entry.mediaType == MediaType.AUDIO
+                    "TEXT" -> entry.mediaType == MediaType.TEXT
+                    "M3U" -> ext == "m3u" || ext == "m3u8"
+                    "ARCHIVE" -> ext in setOf("zip", "rar", "7z", "tar", "gz")
+                    "RECENT" -> (now - entry.lastModified) <= sevenDaysMs
+                    "LARGE" -> entry.sizeBytes >= largeThreshold
+                    else -> true
+                }
+            }
+            .toList()
+
+        val comparator: Comparator<FsEntry> = when {
+            typeFilter == "RECENT" -> compareByDescending<FsEntry> { it.lastModified }
+            typeFilter == "LARGE" -> compareByDescending<FsEntry> { it.sizeBytes }
+            else -> {
+                val base: Comparator<FsEntry> = when (sortMode) {
+                    1 -> compareBy<FsEntry> { it.lastModified }
+                    2 -> compareBy<FsEntry> { it.sizeBytes }
+                    3 -> compareBy<FsEntry> { it.mediaType?.ordinal ?: -1 }.thenBy { it.file.name.lowercase() }
+                    else -> compareBy<FsEntry> { it.file.name.lowercase() }
+                }
+                if (descending) base.reversed() else base
+            }
+        }
+        raw.sortedWith(comparator)
+    }
+
+    fun findTransferConflicts(sources: List<File>, destDir: File, isMove: Boolean): List<Pair<File, File>> {
+        return sources.mapNotNull { src ->
+            val target = File(destDir, src.name)
+            val sameFile = runCatching { src.canonicalPath == target.canonicalPath }.getOrDefault(false)
+            if (target.exists() && !(sameFile && !isMove)) {
+                src to target
+            } else null
+        }
+    }
+
+    suspend fun executeTransferWithPolicies(
+        sources: List<File>,
+        destDir: File,
+        isMove: Boolean,
+        policies: Map<String, FileConflictPolicy>,
+        defaultPolicy: FileConflictPolicy = FileConflictPolicy.RENAME
+    ): OpResult = withContext(Dispatchers.IO) {
+        destDir.mkdirs()
+        var ok = 0
+        var skipped = 0
+        var failed = 0
+        for (src in sources) {
+            runCatching {
+                val rawTarget = File(destDir, src.name)
+                val sameFile = runCatching { src.canonicalPath == rawTarget.canonicalPath }.getOrDefault(false)
+                if (sameFile && isMove) {
+                    skipped++
+                    return@runCatching
+                }
+                val policy = policies[src.absolutePath] ?: defaultPolicy
+                val target: File = when {
+                    !rawTarget.exists() -> rawTarget
+                    sameFile && !isMove -> uniqueTarget(destDir, src.name)
+                    policy == FileConflictPolicy.SKIP -> {
+                        skipped++
+                        return@runCatching
+                    }
+                    policy == FileConflictPolicy.OVERWRITE -> {
+                        if (rawTarget.isDirectory) rawTarget.deleteRecursively()
+                        rawTarget
+                    }
+                    else -> uniqueTarget(destDir, src.name)
+                }
+
+                if (isMove) {
+                    if (target.exists() && policy == FileConflictPolicy.OVERWRITE) target.deleteRecursively()
+                    if (!src.renameTo(target)) {
+                        if (src.isDirectory) src.copyRecursively(target, overwrite = true)
+                        else src.copyTo(target, overwrite = true)
+                        src.deleteRecursively()
+                    }
+                } else {
+                    if (src.isDirectory) src.copyRecursively(target, overwrite = true)
+                    else src.copyTo(target, overwrite = true)
+                }
+                ok++
+            }.onFailure { failed++ }
+        }
+        val verb = if (isMove) "verschoben" else "kopiert"
+        val parts = buildList {
+            if (ok > 0) add("$ok $verb")
+            if (skipped > 0) add("$skipped übersprungen")
+            if (failed > 0) add("$failed fehlgeschlagen")
+        }
+        OpResult(ok, failed, parts.joinToString(", ").ifBlank { "Keine Änderungen" })
     }
 
     suspend fun copyFiles(sources: List<File>, destDir: File): OpResult = withContext(Dispatchers.IO) {
@@ -158,6 +412,119 @@ object FileOperations {
             val dir = File(parent, safeFileName(name))
             if (dir.exists() || dir.mkdirs()) dir else error("Ordner konnte nicht erstellt werden")
         }
+    }
+
+    /**
+     * Creates any file (.txt, .md, .m3u, .json, .csv, or custom extension) directly in [parent].
+     */
+    suspend fun createNewFile(
+        parent: File,
+        rawName: String,
+        extension: String,
+        initialContent: String = ""
+    ): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            parent.mkdirs()
+            val cleanBase = safeFileName(rawName)
+            val cleanExt = extension.trim().removePrefix(".")
+            val finalName = if (cleanExt.isNotBlank() && !cleanBase.endsWith(".$cleanExt", ignoreCase = true)) {
+                "$cleanBase.$cleanExt"
+            } else cleanBase
+            val target = uniqueTarget(parent, finalName)
+            val content = when {
+                initialContent.isNotEmpty() -> initialContent
+                finalName.endsWith(".m3u", true) -> "#EXTM3U\n"
+                finalName.endsWith(".json", true) -> "{\n  \"name\": \"$cleanBase\"\n}\n"
+                finalName.endsWith(".csv", true) -> "Name,Notiz\n"
+                else -> ""
+            }
+            target.writeText(content)
+            target
+        }
+    }
+
+    /**
+     * Moves files safely into `SwipeDeckWorkspace/.Trash/` so they can be restored anytime.
+     */
+    suspend fun moveToTrash(context: Context, targets: List<File>): OpResult = withContext(Dispatchers.IO) {
+        val trash = trashRoot(context)
+        var ok = 0
+        var failed = 0
+        for (src in targets) {
+            runCatching {
+                val dest = uniqueTarget(trash, src.name)
+                if (!src.renameTo(dest)) {
+                    if (src.isDirectory) src.copyRecursively(dest, overwrite = false)
+                    else src.copyTo(dest, overwrite = false)
+                    src.deleteRecursively()
+                }
+            }.onSuccess { ok++ }.onFailure { failed++ }
+        }
+        OpResult(ok, failed, if (failed == 0) "$ok in Papierkorb verschoben" else "$ok in Papierkorb, $failed fehlgeschlagen")
+    }
+
+    /**
+     * Restores files from `.Trash` back to the workspace root (or media subfolder by file type).
+     */
+    suspend fun restoreFromTrash(context: Context, targets: List<File>): OpResult = withContext(Dispatchers.IO) {
+        val root = workspaceRoot(context)
+        var ok = 0
+        var failed = 0
+        for (src in targets) {
+            runCatching {
+                val subDir = if (src.isDirectory) root else when (classifyFile(src)) {
+                    MediaType.IMAGE -> File(root, "Bilder")
+                    MediaType.VIDEO -> File(root, "Videos")
+                    MediaType.AUDIO -> File(root, "Audio")
+                    MediaType.TEXT -> if (src.extension.equals("m3u", true)) File(root, "Playlists") else File(root, "Texte")
+                    null -> root
+                }.apply { mkdirs() }
+                val dest = uniqueTarget(subDir, src.name)
+                if (!src.renameTo(dest)) {
+                    if (src.isDirectory) src.copyRecursively(dest, overwrite = false)
+                    else src.copyTo(dest, overwrite = false)
+                    src.deleteRecursively()
+                }
+            }.onSuccess { ok++ }.onFailure { failed++ }
+        }
+        OpResult(ok, failed, if (failed == 0) "$ok wiederhergestellt" else "$ok wiederhergestellt, $failed fehlgeschlagen")
+    }
+
+    suspend fun emptyTrash(context: Context): OpResult = withContext(Dispatchers.IO) {
+        val trash = trashRoot(context)
+        val items = trash.listFiles().orEmpty().toList()
+        deleteFiles(items)
+    }
+
+    /**
+     * Batch renames multiple files with optional prefix, find/replace, and sequential numbering.
+     */
+    suspend fun batchRenameFiles(
+        files: List<File>,
+        prefix: String,
+        findText: String,
+        replaceText: String,
+        addNumbering: Boolean,
+        startNumber: Int = 1
+    ): OpResult = withContext(Dispatchers.IO) {
+        var ok = 0
+        var failed = 0
+        files.forEachIndexed { idx, file ->
+            runCatching {
+                val parent = file.parentFile ?: error("Kein Elternordner")
+                val dot = if (!file.isDirectory) file.name.lastIndexOf('.') else -1
+                val stem = if (dot > 0) file.name.substring(0, dot) else file.name
+                val ext = if (dot > 0) file.name.substring(dot) else ""
+                val replaced = if (findText.isNotEmpty()) stem.replace(findText, replaceText) else stem
+                val numPart = if (addNumbering) String.format("%02d_", startNumber + idx) else ""
+                val newName = safeFileName("$numPart$prefix$replaced$ext")
+                if (newName != file.name) {
+                    val dest = uniqueTarget(parent, newName)
+                    if (!file.renameTo(dest)) error("Umbenennen fehlgeschlagen")
+                }
+            }.onSuccess { ok++ }.onFailure { failed++ }
+        }
+        OpResult(ok, failed, if (failed == 0) "$ok Dateien umbenannt" else "$ok umbenannt, $failed fehlgeschlagen")
     }
 
     /**

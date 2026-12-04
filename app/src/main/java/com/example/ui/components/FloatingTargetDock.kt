@@ -210,19 +210,14 @@ private fun FloatingCollectionPill(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(32.dp)
-                    .background(accent.copy(alpha = 0.24f), CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = collectionIcon(item.collection.iconKey, item.collection.kind),
-                    contentDescription = item.collection.name,
-                    tint = accent,
-                    modifier = Modifier.size(17.dp)
-                )
-            }
+            CollectionBadgeAvatar(
+                iconKey = item.collection.iconKey,
+                kind = item.collection.kind,
+                accentColor = accent,
+                isActive = isHovered,
+                size = 34.dp,
+                contentDescription = item.collection.name
+            )
 
             Column(
                 verticalArrangement = Arrangement.Center

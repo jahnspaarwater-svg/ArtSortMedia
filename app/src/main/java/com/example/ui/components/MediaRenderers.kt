@@ -100,19 +100,8 @@ fun mediaTypeIcon(type: MediaType): ImageVector = when (type) {
     MediaType.TEXT -> Icons.Filled.Description
 }
 
-fun collectionIcon(iconKey: String, kind: CollectionKind): ImageVector = when (iconKey) {
-    "heart" -> Icons.Filled.Favorite
-    "star" -> Icons.Filled.Star
-    "music" -> Icons.Filled.MusicNote
-    "movie" -> Icons.Filled.Movie
-    "photo" -> Icons.Filled.Image
-    "notes" -> Icons.Filled.Description
-    "archive" -> Icons.Filled.Archive
-    "bolt" -> Icons.Filled.Bolt
-    "playlist" -> Icons.AutoMirrored.Filled.QueueMusic
-    "folder" -> Icons.Filled.Folder
-    else -> if (kind == CollectionKind.PLAYLIST) Icons.AutoMirrored.Filled.QueueMusic else Icons.Filled.Folder
-}
+fun collectionIcon(iconKey: String, kind: CollectionKind): ImageVector =
+    resolveStudioIcon(iconKey, kind)
 
 fun formatFileSize(bytes: Long): String {
     if (bytes <= 0L) return "0 B"

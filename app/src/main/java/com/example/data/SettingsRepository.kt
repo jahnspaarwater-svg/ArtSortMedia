@@ -49,8 +49,13 @@ data class AppSettings(
     val keepScreenOn: Boolean = false,
     val trackListMarginCm: Float = 0.6f,
     val showContextButtons: Boolean = false,
-    // Player Bars
+    // Player Bars & Granular Auto-Hide
+    val autoHideEnabled: Boolean = true,
     val autoHideSeconds: Int = 4,
+    val autoHidePlayerBars: Boolean = true,
+    val autoHideFloatingButtons: Boolean = true,
+    val autoHideModeSwitcher: Boolean = true,
+    val autoHideIdleOpacity: Float = 0.0f, // 0.0 = komplett ausblenden, 0.15..0.55 = transparent abdunkeln
     val barAlpha: Float = 0.94f,
     val showDragHandle: Boolean = true,
     val showTitleStrip: Boolean = true,
@@ -64,16 +69,21 @@ data class AppSettings(
     // Playlists & Floating Icons
     val iconSizeDp: Int = 52,
     val iconShowLabel: Boolean = false,
+    val showDragNameBadge: Boolean = true,
+    val floatingButtonsLocked: Boolean = false,
+    val floatingSnapToGrid: Boolean = false,
     val auraEnabled: Boolean = true,
     val auraIntensity: Float = 0.55f,
     val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.SKIP,
     val m3uRelative: Boolean = true,
-    // Gestures & Navigation
+    // Gestures, Haptics & Navigation
     val swipeThresholdPx: Int = 115,
     val holdMarkMs: Int = 500,
     val showMediaSwitcherBar: Boolean = true,
     val textTwoFingerListGesture: Boolean = true,
     val blockSystemBackEdge: Boolean = false,
+    val hapticFeedbackEnabled: Boolean = true,
+    val confirmBeforeExit: Boolean = false,
     // Image / Slideshow / Video
     val imageMaxZoom: Float = 6f,
     val imageBgIndex: Int = 0, // 0=Schwarz, 1=Dunkel, 2=Weiß
@@ -93,7 +103,17 @@ data class AppSettings(
     val fmSortDescending: Boolean = false,
     val fmShowHidden: Boolean = false,
     val fmGridView: Boolean = false,
+    val fmGridColumns: Int = 3, // 2, 3, or 4
+    val fmFoldersFirst: Boolean = true,
+    val fmShowFileSize: Boolean = true,
+    val fmShowFileDate: Boolean = false,
+    val fmShowExtensions: Boolean = true,
     val fmConfirmDelete: Boolean = true,
+    val fmUseTrash: Boolean = true,
+    val fmAutoRepairSources: Boolean = true,
+    val fmSplitScreen: Boolean = false,
+    val fmSplitVertical: Boolean = false,
+    val fmBookmarksCsv: String = "",
     // Persisted paths & switcher offset
     val lastFolderPath: String = "",
     val switcherOffsetX: Float = 0f,
@@ -112,7 +132,12 @@ class SettingsRepository(private val context: Context) {
         val SHOW_CTX_BUTTONS = booleanPreferencesKey("show_context_buttons")
         val BLOCK_BACK_EDGE = booleanPreferencesKey("block_system_back_edge")
         val IMAGE_BG_INDEX = intPreferencesKey("image_bg_index")
+        val AUTO_HIDE_ENABLED = booleanPreferencesKey("auto_hide_enabled")
         val AUTO_HIDE_SEC = intPreferencesKey("auto_hide_seconds")
+        val AUTO_HIDE_BARS = booleanPreferencesKey("auto_hide_player_bars")
+        val AUTO_HIDE_FLOATING = booleanPreferencesKey("auto_hide_floating_buttons")
+        val AUTO_HIDE_SWITCHER = booleanPreferencesKey("auto_hide_mode_switcher")
+        val AUTO_HIDE_IDLE_OPACITY = floatPreferencesKey("auto_hide_idle_opacity")
         val BAR_ALPHA = floatPreferencesKey("bar_alpha")
         val SHOW_DRAG_HANDLE = booleanPreferencesKey("show_drag_handle")
         val SHOW_TITLE_STRIP = booleanPreferencesKey("show_title_strip")
@@ -124,6 +149,9 @@ class SettingsRepository(private val context: Context) {
         val DEFAULT_REPEAT = booleanPreferencesKey("default_repeat_one")
         val ICON_SIZE = intPreferencesKey("icon_size_dp")
         val ICON_SHOW_LABEL = booleanPreferencesKey("icon_show_label")
+        val SHOW_DRAG_NAME_BADGE = booleanPreferencesKey("show_drag_name_badge")
+        val FLOATING_LOCKED = booleanPreferencesKey("floating_buttons_locked")
+        val FLOATING_SNAP_GRID = booleanPreferencesKey("floating_snap_to_grid")
         val AURA_ENABLED = booleanPreferencesKey("aura_enabled")
         val AURA_INTENSITY = floatPreferencesKey("aura_intensity")
         val DUPLICATE_POLICY = intPreferencesKey("duplicate_policy")
@@ -132,6 +160,8 @@ class SettingsRepository(private val context: Context) {
         val HOLD_MARK_MS = intPreferencesKey("hold_mark_ms")
         val SHOW_SWITCHER = booleanPreferencesKey("show_media_switcher_bar")
         val TEXT_TWO_FINGER = booleanPreferencesKey("text_two_finger_list")
+        val HAPTIC_ENABLED = booleanPreferencesKey("haptic_feedback_enabled")
+        val CONFIRM_EXIT = booleanPreferencesKey("confirm_before_exit")
         val IMAGE_MAX_ZOOM = floatPreferencesKey("image_max_zoom")
         val SLIDESHOW_INTERVAL = intPreferencesKey("slideshow_interval_sec")
         val SLIDESHOW_AUTO = booleanPreferencesKey("slideshow_autostart")
@@ -147,7 +177,17 @@ class SettingsRepository(private val context: Context) {
         val FM_SORT_DESC = booleanPreferencesKey("fm_sort_desc")
         val FM_SHOW_HIDDEN = booleanPreferencesKey("fm_show_hidden")
         val FM_GRID_VIEW = booleanPreferencesKey("fm_grid_view")
+        val FM_GRID_COLS = intPreferencesKey("fm_grid_columns")
+        val FM_FOLDERS_FIRST = booleanPreferencesKey("fm_folders_first")
+        val FM_SHOW_SIZE = booleanPreferencesKey("fm_show_file_size")
+        val FM_SHOW_DATE = booleanPreferencesKey("fm_show_file_date")
+        val FM_SHOW_EXT = booleanPreferencesKey("fm_show_extensions")
         val FM_CONFIRM_DELETE = booleanPreferencesKey("fm_confirm_delete")
+        val FM_USE_TRASH = booleanPreferencesKey("fm_use_trash")
+        val FM_AUTO_REPAIR = booleanPreferencesKey("fm_auto_repair_sources")
+        val FM_SPLIT_SCREEN = booleanPreferencesKey("fm_split_screen")
+        val FM_SPLIT_VERTICAL = booleanPreferencesKey("fm_split_vertical")
+        val FM_BOOKMARKS = stringPreferencesKey("fm_bookmarks_csv")
         val LAST_FOLDER = stringPreferencesKey("last_folder_path")
         val SWITCHER_X = floatPreferencesKey("switcher_offset_x")
         val SWITCHER_Y = floatPreferencesKey("switcher_offset_y")
@@ -163,7 +203,12 @@ class SettingsRepository(private val context: Context) {
             keepScreenOn = p[K.KEEP_SCREEN_ON] ?: false,
             trackListMarginCm = (p[K.TRACK_MARGIN_CM] ?: 0.6f).coerceIn(0f, 2.0f),
             showContextButtons = p[K.SHOW_CTX_BUTTONS] ?: false,
-            autoHideSeconds = (p[K.AUTO_HIDE_SEC] ?: 4).coerceIn(2, 15),
+            autoHideEnabled = p[K.AUTO_HIDE_ENABLED] ?: true,
+            autoHideSeconds = (p[K.AUTO_HIDE_SEC] ?: 4).coerceIn(2, 30),
+            autoHidePlayerBars = p[K.AUTO_HIDE_BARS] ?: true,
+            autoHideFloatingButtons = p[K.AUTO_HIDE_FLOATING] ?: true,
+            autoHideModeSwitcher = p[K.AUTO_HIDE_SWITCHER] ?: true,
+            autoHideIdleOpacity = (p[K.AUTO_HIDE_IDLE_OPACITY] ?: 0.0f).coerceIn(0.0f, 0.6f),
             barAlpha = (p[K.BAR_ALPHA] ?: 0.94f).coerceIn(0.35f, 1.0f),
             showDragHandle = p[K.SHOW_DRAG_HANDLE] ?: true,
             showTitleStrip = p[K.SHOW_TITLE_STRIP] ?: true,
@@ -175,6 +220,9 @@ class SettingsRepository(private val context: Context) {
             defaultRepeatOne = p[K.DEFAULT_REPEAT] ?: false,
             iconSizeDp = (p[K.ICON_SIZE] ?: 52).coerceIn(40, 72),
             iconShowLabel = p[K.ICON_SHOW_LABEL] ?: false,
+            showDragNameBadge = p[K.SHOW_DRAG_NAME_BADGE] ?: true,
+            floatingButtonsLocked = p[K.FLOATING_LOCKED] ?: false,
+            floatingSnapToGrid = p[K.FLOATING_SNAP_GRID] ?: false,
             auraEnabled = p[K.AURA_ENABLED] ?: true,
             auraIntensity = (p[K.AURA_INTENSITY] ?: 0.55f).coerceIn(0.15f, 1.0f),
             duplicatePolicy = DuplicatePolicy.entries[dupOrdinal],
@@ -184,6 +232,8 @@ class SettingsRepository(private val context: Context) {
             showMediaSwitcherBar = p[K.SHOW_SWITCHER] ?: true,
             textTwoFingerListGesture = p[K.TEXT_TWO_FINGER] ?: true,
             blockSystemBackEdge = p[K.BLOCK_BACK_EDGE] ?: false,
+            hapticFeedbackEnabled = p[K.HAPTIC_ENABLED] ?: true,
+            confirmBeforeExit = p[K.CONFIRM_EXIT] ?: false,
             imageMaxZoom = (p[K.IMAGE_MAX_ZOOM] ?: 6f).coerceIn(2f, 10f),
             imageBgIndex = (p[K.IMAGE_BG_INDEX] ?: 0).coerceIn(0, 2),
             slideshowIntervalSeconds = (p[K.SLIDESHOW_INTERVAL] ?: 5).coerceIn(2, 20),
@@ -200,7 +250,17 @@ class SettingsRepository(private val context: Context) {
             fmSortDescending = p[K.FM_SORT_DESC] ?: false,
             fmShowHidden = p[K.FM_SHOW_HIDDEN] ?: false,
             fmGridView = p[K.FM_GRID_VIEW] ?: false,
+            fmGridColumns = (p[K.FM_GRID_COLS] ?: 3).coerceIn(2, 4),
+            fmFoldersFirst = p[K.FM_FOLDERS_FIRST] ?: true,
+            fmShowFileSize = p[K.FM_SHOW_SIZE] ?: true,
+            fmShowFileDate = p[K.FM_SHOW_DATE] ?: false,
+            fmShowExtensions = p[K.FM_SHOW_EXT] ?: true,
             fmConfirmDelete = p[K.FM_CONFIRM_DELETE] ?: true,
+            fmUseTrash = p[K.FM_USE_TRASH] ?: true,
+            fmAutoRepairSources = p[K.FM_AUTO_REPAIR] ?: true,
+            fmSplitScreen = p[K.FM_SPLIT_SCREEN] ?: false,
+            fmSplitVertical = p[K.FM_SPLIT_VERTICAL] ?: false,
+            fmBookmarksCsv = p[K.FM_BOOKMARKS] ?: "",
             lastFolderPath = p[K.LAST_FOLDER] ?: "",
             switcherOffsetX = p[K.SWITCHER_X] ?: 0f,
             switcherOffsetY = p[K.SWITCHER_Y] ?: 0f
@@ -223,7 +283,12 @@ class SettingsRepository(private val context: Context) {
             p[K.SHOW_CTX_BUTTONS] = s.showContextButtons
             p[K.BLOCK_BACK_EDGE] = s.blockSystemBackEdge
             p[K.IMAGE_BG_INDEX] = s.imageBgIndex.coerceIn(0, 2)
-            p[K.AUTO_HIDE_SEC] = s.autoHideSeconds.coerceIn(2, 15)
+            p[K.AUTO_HIDE_ENABLED] = s.autoHideEnabled
+            p[K.AUTO_HIDE_SEC] = s.autoHideSeconds.coerceIn(2, 30)
+            p[K.AUTO_HIDE_BARS] = s.autoHidePlayerBars
+            p[K.AUTO_HIDE_FLOATING] = s.autoHideFloatingButtons
+            p[K.AUTO_HIDE_SWITCHER] = s.autoHideModeSwitcher
+            p[K.AUTO_HIDE_IDLE_OPACITY] = s.autoHideIdleOpacity.coerceIn(0.0f, 0.6f)
             p[K.BAR_ALPHA] = s.barAlpha.coerceIn(0.35f, 1.0f)
             p[K.SHOW_DRAG_HANDLE] = s.showDragHandle
             p[K.SHOW_TITLE_STRIP] = s.showTitleStrip
@@ -235,6 +300,9 @@ class SettingsRepository(private val context: Context) {
             p[K.DEFAULT_REPEAT] = s.defaultRepeatOne
             p[K.ICON_SIZE] = s.iconSizeDp.coerceIn(40, 72)
             p[K.ICON_SHOW_LABEL] = s.iconShowLabel
+            p[K.SHOW_DRAG_NAME_BADGE] = s.showDragNameBadge
+            p[K.FLOATING_LOCKED] = s.floatingButtonsLocked
+            p[K.FLOATING_SNAP_GRID] = s.floatingSnapToGrid
             p[K.AURA_ENABLED] = s.auraEnabled
             p[K.AURA_INTENSITY] = s.auraIntensity.coerceIn(0.15f, 1.0f)
             p[K.DUPLICATE_POLICY] = s.duplicatePolicy.ordinal
@@ -243,6 +311,8 @@ class SettingsRepository(private val context: Context) {
             p[K.HOLD_MARK_MS] = s.holdMarkMs.coerceIn(250, 1500)
             p[K.SHOW_SWITCHER] = s.showMediaSwitcherBar
             p[K.TEXT_TWO_FINGER] = s.textTwoFingerListGesture
+            p[K.HAPTIC_ENABLED] = s.hapticFeedbackEnabled
+            p[K.CONFIRM_EXIT] = s.confirmBeforeExit
             p[K.IMAGE_MAX_ZOOM] = s.imageMaxZoom.coerceIn(2f, 10f)
             p[K.SLIDESHOW_INTERVAL] = s.slideshowIntervalSeconds.coerceIn(2, 20)
             p[K.SLIDESHOW_AUTO] = s.slideshowAutostart
@@ -258,7 +328,17 @@ class SettingsRepository(private val context: Context) {
             p[K.FM_SORT_DESC] = s.fmSortDescending
             p[K.FM_SHOW_HIDDEN] = s.fmShowHidden
             p[K.FM_GRID_VIEW] = s.fmGridView
+            p[K.FM_GRID_COLS] = s.fmGridColumns.coerceIn(2, 4)
+            p[K.FM_FOLDERS_FIRST] = s.fmFoldersFirst
+            p[K.FM_SHOW_SIZE] = s.fmShowFileSize
+            p[K.FM_SHOW_DATE] = s.fmShowFileDate
+            p[K.FM_SHOW_EXT] = s.fmShowExtensions
             p[K.FM_CONFIRM_DELETE] = s.fmConfirmDelete
+            p[K.FM_USE_TRASH] = s.fmUseTrash
+            p[K.FM_AUTO_REPAIR] = s.fmAutoRepairSources
+            p[K.FM_SPLIT_SCREEN] = s.fmSplitScreen
+            p[K.FM_SPLIT_VERTICAL] = s.fmSplitVertical
+            p[K.FM_BOOKMARKS] = s.fmBookmarksCsv
             p[K.LAST_FOLDER] = s.lastFolderPath
             p[K.SWITCHER_X] = s.switcherOffsetX
             p[K.SWITCHER_Y] = s.switcherOffsetY
@@ -277,7 +357,12 @@ class SettingsRepository(private val context: Context) {
             put("showContextButtons", s.showContextButtons)
             put("blockSystemBackEdge", s.blockSystemBackEdge)
             put("imageBgIndex", s.imageBgIndex)
+            put("autoHideEnabled", s.autoHideEnabled)
             put("autoHideSeconds", s.autoHideSeconds)
+            put("autoHidePlayerBars", s.autoHidePlayerBars)
+            put("autoHideFloatingButtons", s.autoHideFloatingButtons)
+            put("autoHideModeSwitcher", s.autoHideModeSwitcher)
+            put("autoHideIdleOpacity", s.autoHideIdleOpacity.toDouble())
             put("barAlpha", s.barAlpha.toDouble())
             put("showDragHandle", s.showDragHandle)
             put("showTitleStrip", s.showTitleStrip)
@@ -287,6 +372,9 @@ class SettingsRepository(private val context: Context) {
             put("showAudioThumbnail", s.showAudioThumbnail)
             put("iconSizeDp", s.iconSizeDp)
             put("iconShowLabel", s.iconShowLabel)
+            put("showDragNameBadge", s.showDragNameBadge)
+            put("floatingButtonsLocked", s.floatingButtonsLocked)
+            put("floatingSnapToGrid", s.floatingSnapToGrid)
             put("auraEnabled", s.auraEnabled)
             put("auraIntensity", s.auraIntensity.toDouble())
             put("duplicatePolicy", s.duplicatePolicy.ordinal)
@@ -295,6 +383,8 @@ class SettingsRepository(private val context: Context) {
             put("holdMarkMs", s.holdMarkMs)
             put("showMediaSwitcherBar", s.showMediaSwitcherBar)
             put("textTwoFingerListGesture", s.textTwoFingerListGesture)
+            put("hapticFeedbackEnabled", s.hapticFeedbackEnabled)
+            put("confirmBeforeExit", s.confirmBeforeExit)
             put("imageMaxZoom", s.imageMaxZoom.toDouble())
             put("slideshowIntervalSeconds", s.slideshowIntervalSeconds)
             put("muteVideosDefault", s.muteVideosDefault)
@@ -309,7 +399,17 @@ class SettingsRepository(private val context: Context) {
             put("fmSortDescending", s.fmSortDescending)
             put("fmShowHidden", s.fmShowHidden)
             put("fmGridView", s.fmGridView)
+            put("fmGridColumns", s.fmGridColumns)
+            put("fmFoldersFirst", s.fmFoldersFirst)
+            put("fmShowFileSize", s.fmShowFileSize)
+            put("fmShowFileDate", s.fmShowFileDate)
+            put("fmShowExtensions", s.fmShowExtensions)
             put("fmConfirmDelete", s.fmConfirmDelete)
+            put("fmUseTrash", s.fmUseTrash)
+            put("fmAutoRepairSources", s.fmAutoRepairSources)
+            put("fmSplitScreen", s.fmSplitScreen)
+            put("fmSplitVertical", s.fmSplitVertical)
+            put("fmBookmarksCsv", s.fmBookmarksCsv)
         }
         root.put("settings", settingsObj)
         val plArray = org.json.JSONArray()
@@ -344,7 +444,12 @@ class SettingsRepository(private val context: Context) {
                 showContextButtons = obj.optBoolean("showContextButtons", current.showContextButtons),
                 blockSystemBackEdge = obj.optBoolean("blockSystemBackEdge", current.blockSystemBackEdge),
                 imageBgIndex = obj.optInt("imageBgIndex", current.imageBgIndex),
+                autoHideEnabled = obj.optBoolean("autoHideEnabled", current.autoHideEnabled),
                 autoHideSeconds = obj.optInt("autoHideSeconds", current.autoHideSeconds),
+                autoHidePlayerBars = obj.optBoolean("autoHidePlayerBars", current.autoHidePlayerBars),
+                autoHideFloatingButtons = obj.optBoolean("autoHideFloatingButtons", current.autoHideFloatingButtons),
+                autoHideModeSwitcher = obj.optBoolean("autoHideModeSwitcher", current.autoHideModeSwitcher),
+                autoHideIdleOpacity = obj.optDouble("autoHideIdleOpacity", current.autoHideIdleOpacity.toDouble()).toFloat(),
                 barAlpha = obj.optDouble("barAlpha", current.barAlpha.toDouble()).toFloat(),
                 showDragHandle = obj.optBoolean("showDragHandle", current.showDragHandle),
                 showTitleStrip = obj.optBoolean("showTitleStrip", current.showTitleStrip),
@@ -354,6 +459,9 @@ class SettingsRepository(private val context: Context) {
                 showAudioThumbnail = obj.optBoolean("showAudioThumbnail", current.showAudioThumbnail),
                 iconSizeDp = obj.optInt("iconSizeDp", current.iconSizeDp),
                 iconShowLabel = obj.optBoolean("iconShowLabel", current.iconShowLabel),
+                showDragNameBadge = obj.optBoolean("showDragNameBadge", current.showDragNameBadge),
+                floatingButtonsLocked = obj.optBoolean("floatingButtonsLocked", current.floatingButtonsLocked),
+                floatingSnapToGrid = obj.optBoolean("floatingSnapToGrid", current.floatingSnapToGrid),
                 auraEnabled = obj.optBoolean("auraEnabled", current.auraEnabled),
                 auraIntensity = obj.optDouble("auraIntensity", current.auraIntensity.toDouble()).toFloat(),
                 duplicatePolicy = DuplicatePolicy.entries.getOrElse(obj.optInt("duplicatePolicy", current.duplicatePolicy.ordinal)) { current.duplicatePolicy },
@@ -362,6 +470,8 @@ class SettingsRepository(private val context: Context) {
                 holdMarkMs = obj.optInt("holdMarkMs", current.holdMarkMs),
                 showMediaSwitcherBar = obj.optBoolean("showMediaSwitcherBar", current.showMediaSwitcherBar),
                 textTwoFingerListGesture = obj.optBoolean("textTwoFingerListGesture", current.textTwoFingerListGesture),
+                hapticFeedbackEnabled = obj.optBoolean("hapticFeedbackEnabled", current.hapticFeedbackEnabled),
+                confirmBeforeExit = obj.optBoolean("confirmBeforeExit", current.confirmBeforeExit),
                 imageMaxZoom = obj.optDouble("imageMaxZoom", current.imageMaxZoom.toDouble()).toFloat(),
                 slideshowIntervalSeconds = obj.optInt("slideshowIntervalSeconds", current.slideshowIntervalSeconds),
                 muteVideosDefault = obj.optBoolean("muteVideosDefault", current.muteVideosDefault),
@@ -376,7 +486,17 @@ class SettingsRepository(private val context: Context) {
                 fmSortDescending = obj.optBoolean("fmSortDescending", current.fmSortDescending),
                 fmShowHidden = obj.optBoolean("fmShowHidden", current.fmShowHidden),
                 fmGridView = obj.optBoolean("fmGridView", current.fmGridView),
-                fmConfirmDelete = obj.optBoolean("fmConfirmDelete", current.fmConfirmDelete)
+                fmGridColumns = obj.optInt("fmGridColumns", current.fmGridColumns).coerceIn(2, 4),
+                fmFoldersFirst = obj.optBoolean("fmFoldersFirst", current.fmFoldersFirst),
+                fmShowFileSize = obj.optBoolean("fmShowFileSize", current.fmShowFileSize),
+                fmShowFileDate = obj.optBoolean("fmShowFileDate", current.fmShowFileDate),
+                fmShowExtensions = obj.optBoolean("fmShowExtensions", current.fmShowExtensions),
+                fmConfirmDelete = obj.optBoolean("fmConfirmDelete", current.fmConfirmDelete),
+                fmUseTrash = obj.optBoolean("fmUseTrash", current.fmUseTrash),
+                fmAutoRepairSources = obj.optBoolean("fmAutoRepairSources", current.fmAutoRepairSources),
+                fmSplitScreen = obj.optBoolean("fmSplitScreen", current.fmSplitScreen),
+                fmSplitVertical = obj.optBoolean("fmSplitVertical", current.fmSplitVertical),
+                fmBookmarksCsv = obj.optString("fmBookmarksCsv", current.fmBookmarksCsv)
             )
             saveAll(updated)
             true

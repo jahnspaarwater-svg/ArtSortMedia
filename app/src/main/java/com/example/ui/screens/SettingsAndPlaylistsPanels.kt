@@ -29,12 +29,16 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Folder
+import androidx.compose.material.icons.filled.RestartAlt
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Upload
 import androidx.compose.material3.AlertDialog
@@ -75,7 +79,13 @@ import com.example.data.CollectionKind
 import com.example.data.CollectionWithCount
 import com.example.data.DuplicatePolicy
 import com.example.data.MediaCollectionEntity
+import com.example.data.MediaFileEntity
 import com.example.data.SettingsAnchor
+import com.example.ui.components.CollectionBadgeAvatar
+import com.example.ui.components.FloatingButtonDesignerDialog
+import com.example.ui.components.FloatingButtonDraft
+import com.example.ui.components.PlaylistToCopiesDialog
+import com.example.ui.components.PlaylistToCopiesOptions
 import com.example.ui.components.collectionIcon
 import com.example.ui.theme.JetBrainsMonoFamily
 
@@ -89,6 +99,8 @@ fun SettingsScreen(
     anchor: SettingsAnchor,
     onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit,
     onOpenPlaylistManager: () -> Unit,
+    onResetFloatingPositions: () -> Unit,
+    onRunGlobalAutoRepair: () -> Unit,
     onExportProfileJson: () -> Unit,
     onImportProfileJson: () -> Unit,
     onBack: () -> Unit,
@@ -217,17 +229,53 @@ fun SettingsScreen(
                     }
                 }
 
-                // 1. PLAYER-LEISTEN
-                if (matches("player", "leiste", "auto-hide", "ausblenden", "deckkraft", "titelstreifen", "ziehpunkt")) {
+                // 1. PLAYER-LEISTEN & GRANULARES AUTO-HIDE
+                if (matches("player", "leiste", "auto-hide", "ausblenden", "transparenz", "deckkraft", "titelstreifen", "ziehpunkt", "button", "ruhezustand")) {
                     item(key = "sec_bars") {
-                        SettingsCard(title = "Player-Leisten (Oben & Unten)") {
-                            SliderSettingRow(
-                                title = "Auto-Hide nach Inaktivität",
-                                valueLabel = "${settings.autoHideSeconds} Sek.",
-                                value = settings.autoHideSeconds.toFloat(),
-                                range = 2f..15f,
-                                onValueChange = { v -> onUpdateSettings { it.copy(autoHideSeconds = v.toInt()) } }
+                        SettingsCard(title = "Player-Leisten & Automatisches Ausblenden") {
+                            ToggleSettingRow(
+                                title = "Automatisches Ausblenden aktiv",
+                                subtitle = "Blendet ausgewählte Bedienelemente nach Inaktivität aus oder dunkelt sie ab",
+                                checked = settings.autoHideEnabled,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(autoHideEnabled = c) } }
                             )
+                            if (settings.autoHideEnabled) {
+                                SliderSettingRow(
+                                    title = "Ausblenden nach Inaktivität",
+                                    valueLabel = "${settings.autoHideSeconds} Sek.",
+                                    value = settings.autoHideSeconds.toFloat(),
+                                    range = 2f..30f,
+                                    onValueChange = { v -> onUpdateSettings { it.copy(autoHideSeconds = v.toInt()) } }
+                                )
+                                SliderSettingRow(
+                                    title = "Sichtbarkeit im Ruhezustand",
+                                    valueLabel = if (settings.autoHideIdleOpacity <= 0.02f) "Komplett weg" else "${(settings.autoHideIdleOpacity * 100).toInt()}%",
+                                    value = settings.autoHideIdleOpacity,
+                                    range = 0.0f..0.55f,
+                                    onValueChange = { v ->
+                                        val snapped = if (v < 0.05f) 0.0f else v
+                                        onUpdateSettings { it.copy(autoHideIdleOpacity = snapped) }
+                                    }
+                                )
+                                ToggleSettingRow(
+                                    title = "Player-Leisten (Oben & Unten) ausblenden",
+                                    subtitle = "Betrifft Titel-Leiste & Musikplayer-Leiste auf Stufe 0",
+                                    checked = settings.autoHidePlayerBars,
+                                    onCheckedChange = { c -> onUpdateSettings { it.copy(autoHidePlayerBars = c) } }
+                                )
+                                ToggleSettingRow(
+                                    title = "Floating-Playlist-Buttons ausblenden",
+                                    subtitle = "Schwebende Sortier-Buttons am rechten Rand automatisch ausblenden",
+                                    checked = settings.autoHideFloatingButtons,
+                                    onCheckedChange = { c -> onUpdateSettings { it.copy(autoHideFloatingButtons = c) } }
+                                )
+                                ToggleSettingRow(
+                                    title = "Schwebende Medienleiste ausblenden",
+                                    subtitle = "Schnellwahl-Leiste am linken Rand automatisch ausblenden",
+                                    checked = settings.autoHideModeSwitcher,
+                                    onCheckedChange = { c -> onUpdateSettings { it.copy(autoHideModeSwitcher = c) } }
+                                )
+                            }
                             SliderSettingRow(
                                 title = "Leisten-Deckkraft",
                                 valueLabel = "${(settings.barAlpha * 100).toInt()}%",
@@ -261,7 +309,7 @@ fun SettingsScreen(
                 }
 
                 // 2. PLAYLISTS & FLOATING-ICONS
-                if (matches("playlist", "ordner", "floating", "icon", "aura", "duplikat", "m3u", "kopie")) {
+                if (matches("playlist", "ordner", "floating", "icon", "aura", "duplikat", "m3u", "kopie", "verschieben", "sperren", "raster", "name", "position")) {
                     item(key = "sec_playlists") {
                         SettingsCard(title = "Playlists, Ordner & Floating-Icons") {
                             Button(
@@ -281,10 +329,28 @@ fun SettingsScreen(
                                 onValueChange = { v -> onUpdateSettings { it.copy(iconSizeDp = v.toInt()) } }
                             )
                             ToggleSettingRow(
-                                title = "Namen unter Icons anzeigen",
-                                subtitle = "Zeigt den Playlist-Namen unter dem runden Button",
+                                title = "Namen dauerhaft unter Icons anzeigen",
+                                subtitle = "Zeigt den Playlist-Namen immer unter dem runden Button",
                                 checked = settings.iconShowLabel,
                                 onCheckedChange = { c -> onUpdateSettings { it.copy(iconShowLabel = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Button-Namen beim Verschieben einblenden",
+                                subtitle = "Zeigt beim Ziehen ein deutliches Namens-Schild über dem Button",
+                                checked = settings.showDragNameBadge,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(showDragNameBadge = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Button-Positionen sperren",
+                                subtitle = "Verhindert versehentliches Verschieben von Floating-Buttons & Medienleiste",
+                                checked = settings.floatingButtonsLocked,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(floatingButtonsLocked = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Magnetisches Raster (Snap-to-Grid)",
+                                subtitle = "Richtet verschobene Floating-Buttons sauber am 24-px-Raster aus",
+                                checked = settings.floatingSnapToGrid,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(floatingSnapToGrid = c) } }
                             )
                             ToggleSettingRow(
                                 title = "Aura-Leuchten aktiv",
@@ -300,6 +366,17 @@ fun SettingsScreen(
                                     range = 0.15f..1.0f,
                                     onValueChange = { v -> onUpdateSettings { it.copy(auraIntensity = v) } }
                                 )
+                            }
+                            OutlinedButton(
+                                onClick = onResetFloatingPositions,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 4.dp)
+                                    .testTag("settings_reset_floating_pos_btn")
+                            ) {
+                                Icon(Icons.Default.RestartAlt, null, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(6.dp))
+                                Text("Alle Button-Positionen zurücksetzen")
                             }
                             Text(
                                 text = "Duplikat-Regel bei Kopien",
@@ -353,10 +430,10 @@ fun SettingsScreen(
                     }
                 }
 
-                // 4. GESTEN & NAVIGATION
-                if (matches("geste", "wisch", "schwellwert", "medienleiste", "switcher", "finger", "rand", "zurück")) {
+                // 4. GESTEN, HAPTIK & NAVIGATION
+                if (matches("geste", "wisch", "schwellwert", "medienleiste", "switcher", "finger", "rand", "zurück", "haptik", "vibration", "beenden")) {
                     item(key = "sec_gestures") {
-                        SettingsCard(title = "Gesten & Navigation") {
+                        SettingsCard(title = "Gesten, Haptik & Navigation") {
                             SliderSettingRow(
                                 title = "Wisch-Schwellwert",
                                 valueLabel = "${settings.swipeThresholdPx} px",
@@ -365,8 +442,20 @@ fun SettingsScreen(
                                 onValueChange = { v -> onUpdateSettings { it.copy(swipeThresholdPx = v.toInt()) } }
                             )
                             ToggleSettingRow(
+                                title = "Haptisches Feedback (Vibration)",
+                                subtitle = "Taktile Rückmeldung beim Antippen, Halten & Ziehen von Buttons",
+                                checked = settings.hapticFeedbackEnabled,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(hapticFeedbackEnabled = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Doppel-Zurück zum Beenden",
+                                subtitle = "Verhindert versehentliches Schließen der App auf der Startebene",
+                                checked = settings.confirmBeforeExit,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(confirmBeforeExit = c) } }
+                            )
+                            ToggleSettingRow(
                                 title = "Schwebende Medienleiste",
-                                subtitle = "Frei verschiebbare Schnellwahl (Bild/Video/Audio/Text/4× Deck)",
+                                subtitle = "Frei verschiebbare Schnellwahl (Bild/Video/Audio/Text/MD/Studio)",
                                 checked = settings.showMediaSwitcherBar,
                                 onCheckedChange = { c -> onUpdateSettings { it.copy(showMediaSwitcherBar = c) } }
                             )
@@ -488,14 +577,65 @@ fun SettingsScreen(
                 }
 
                 // 7. DATEIMANAGER & PROFIL-EXPORT
-                if (matches("dateimanager", "raster", "löschen", "versteckt", "export", "import", "profil", "json")) {
+                if (matches("dateimanager", "explorer", "split", "dual", "raster", "spalten", "papierkorb", "trash", "löschen", "versteckt", "quelle", "reparieren", "export", "import", "profil", "json")) {
                     item(key = "sec_fm_profile") {
-                        SettingsCard(title = "Dateimanager & Profil-Backup (JSON)") {
+                        SettingsCard(title = "Dateimanager, Split-Screen & Backup") {
+                            ToggleSettingRow(
+                                title = "Split-Screen (2 Ordner gleichzeitig)",
+                                subtitle = "Öffnet zwei unabhängige Explorer-Fenster zum direkten Kopieren & Verschieben",
+                                checked = settings.fmSplitScreen,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmSplitScreen = c) } }
+                            )
                             ToggleSettingRow(
                                 title = "Rasteransicht (Grid)",
                                 subtitle = "Zeigt Dateien im Dateimanager als Kacheln",
                                 checked = settings.fmGridView,
                                 onCheckedChange = { c -> onUpdateSettings { it.copy(fmGridView = c) } }
+                            )
+                            Text(
+                                text = "Raster-Spaltenzahl",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                modifier = Modifier.padding(top = 4.dp, bottom = 4.dp)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf(2, 3, 4).forEach { cols ->
+                                    FilterChip(
+                                        selected = settings.fmGridColumns == cols,
+                                        onClick = { onUpdateSettings { it.copy(fmGridColumns = cols) } },
+                                        label = { Text("$cols Spalten") }
+                                    )
+                                }
+                            }
+                            ToggleSettingRow(
+                                title = "Ordner immer oben anzeigen",
+                                subtitle = "Sortiert Unterordner vor einzelnen Dateien",
+                                checked = settings.fmFoldersFirst,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmFoldersFirst = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Dateigröße anzeigen",
+                                subtitle = "Zeigt KB / MB unter jedem Eintrag",
+                                checked = settings.fmShowFileSize,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmShowFileSize = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Änderungsdatum anzeigen",
+                                subtitle = "Zeigt Datum & Uhrzeit in der Dateiliste",
+                                checked = settings.fmShowFileDate,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmShowFileDate = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Dateiendungen anzeigen",
+                                subtitle = "Zeigt .mp3, .mp4, .jpg, .m3u am Dateinamen",
+                                checked = settings.fmShowExtensions,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmShowExtensions = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Papierkorb (.Trash) verwenden",
+                                subtitle = "Gelöschte Dateien sicher zwischenlagern & wiederherstellen",
+                                checked = settings.fmUseTrash,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmUseTrash = c) } }
                             )
                             ToggleSettingRow(
                                 title = "Vor dem Löschen bestätigen",
@@ -509,6 +649,21 @@ fun SettingsScreen(
                                 checked = settings.fmShowHidden,
                                 onCheckedChange = { c -> onUpdateSettings { it.copy(fmShowHidden = c) } }
                             )
+                            ToggleSettingRow(
+                                title = "Fehlende Quellen automatisch finden",
+                                subtitle = "Sucht verschobene/umbenannte Dateien bei Playlist-Kopien automatisch",
+                                checked = settings.fmAutoRepairSources,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(fmAutoRepairSources = c) } }
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            Button(
+                                onClick = onRunGlobalAutoRepair,
+                                modifier = Modifier.fillMaxWidth().testTag("settings_auto_repair_all")
+                            ) {
+                                Icon(Icons.Default.AutoFixHigh, null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text("Alle Quellen & Playlists automatisch prüfen")
+                            }
                             Spacer(Modifier.height(10.dp))
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -685,17 +840,23 @@ private fun FreeAccentColorPicker(
 @Composable
 fun PlaylistManagerPanel(
     playlists: List<CollectionWithCount>,
-    onCreatePlaylist: (name: String, kind: CollectionKind, colorHex: Long, iconKey: String, action: AssignmentAction) -> Unit,
+    mediaThumbnails: List<MediaFileEntity>,
+    settings: AppSettings,
+    onSaveButtonDraft: (FloatingButtonDraft) -> Unit,
     onToggleFloating: (Long, Boolean) -> Unit,
     onChangeAction: (Long, AssignmentAction) -> Unit,
     onUpdateFolder: (Long, String) -> Unit,
     onUpdateColor: (Long, Long) -> Unit,
+    onConvertPlaylistToCopies: (MediaCollectionEntity, PlaylistToCopiesOptions) -> Unit,
+    onRunGlobalAutoRepair: () -> Unit,
     onDeletePlaylist: (Long) -> Unit,
     onBack: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var showCreateDialog by remember { mutableStateOf(false) }
+    var editingCollection by remember { mutableStateOf<MediaCollectionEntity?>(null) }
     var editingFolderFor by remember { mutableStateOf<MediaCollectionEntity?>(null) }
+    var convertingPlaylist by remember { mutableStateOf<MediaCollectionEntity?>(null) }
 
     Surface(
         modifier = modifier.fillMaxSize(),
@@ -729,6 +890,12 @@ fun PlaylistManagerPanel(
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
+                IconButton(
+                    onClick = onRunGlobalAutoRepair,
+                    modifier = Modifier.testTag("playlist_mgr_auto_repair")
+                ) {
+                    Icon(Icons.Default.AutoFixHigh, "Quellen prüfen & reparieren", tint = MaterialTheme.colorScheme.primary)
+                }
                 Button(
                     onClick = { showCreateDialog = true },
                     modifier = Modifier.testTag("playlist_mgr_create")
@@ -756,21 +923,15 @@ fun PlaylistManagerPanel(
                     ) {
                         Column(modifier = Modifier.padding(14.dp)) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .size(42.dp)
-                                        .clip(CircleShape)
-                                        .background(tint.copy(alpha = 0.22f))
-                                        .border(1.5.dp, tint, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = collectionIcon(col.iconKey, col.kind),
-                                        contentDescription = null,
-                                        tint = tint,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
+                                CollectionBadgeAvatar(
+                                    iconKey = col.iconKey,
+                                    kind = col.kind,
+                                    accentColor = tint,
+                                    isActive = col.isPinnedFloating,
+                                    size = 46.dp,
+                                    contentDescription = col.name,
+                                    modifier = Modifier.clickable { editingCollection = col }
+                                )
                                 Spacer(Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -792,6 +953,12 @@ fun PlaylistManagerPanel(
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
+                                }
+                                IconButton(
+                                    onClick = { editingCollection = col },
+                                    modifier = Modifier.testTag("playlist_edit_${col.id}")
+                                ) {
+                                    Icon(Icons.Default.Edit, "Icon & Button bearbeiten", tint = tint)
                                 }
                                 Switch(
                                     checked = col.isPinnedFloating,
@@ -872,6 +1039,21 @@ fun PlaylistManagerPanel(
                                     }
                                 }
                             }
+
+                            if (item.itemCount > 0) {
+                                Spacer(Modifier.height(8.dp))
+                                OutlinedButton(
+                                    onClick = { convertingPlaylist = col },
+                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("playlist_to_copies_${col.id}")
+                                ) {
+                                    Icon(Icons.Default.ContentCopy, null, tint = tint, modifier = Modifier.size(15.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("In Kopien umwandeln (inkl. Auto-Quellsuche)", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                }
+                            }
                         }
                     }
                 }
@@ -910,74 +1092,41 @@ fun PlaylistManagerPanel(
     }
 
     if (showCreateDialog) {
-        var name by remember { mutableStateOf("") }
-        var kind by remember { mutableStateOf(CollectionKind.PLAYLIST) }
-        var action by remember { mutableStateOf(AssignmentAction.UNSET) }
-        var colorHex by remember { mutableStateOf(0xFF22D3EEL) }
-        val colors = listOf(0xFF22D3EEL, 0xFFFF8A3DL, 0xFF34D399L, 0xFFA78BFAL, 0xFFFF4D6DL, 0xFFFBBF24L)
-
-        AlertDialog(
-            onDismissRequest = { showCreateDialog = false },
-            title = { Text("Neue Playlist / Ziel-Ordner") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("Name") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        CollectionKind.entries.forEach { k ->
-                            FilterChip(
-                                selected = kind == k,
-                                onClick = { kind = k },
-                                label = { Text(k.label) }
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        colors.forEach { c ->
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(c))
-                                    .border(if (colorHex == c) 2.5.dp else 1.dp, Color.White, CircleShape)
-                                    .clickable { colorHex = c }
-                            )
-                        }
-                    }
-                    Text("Ablage-Art", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        AssignmentAction.entries.forEach { a ->
-                            FilterChip(
-                                selected = action == a,
-                                onClick = { action = a },
-                                label = { Text(a.shortLabel) }
-                            )
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        if (name.isNotBlank()) {
-                            val iconKey = if (kind == CollectionKind.PLAYLIST) "playlist" else "folder"
-                            onCreatePlaylist(name.trim(), kind, colorHex, iconKey, action)
-                            showCreateDialog = false
-                        }
-                    }
-                ) { Text("Anlegen") }
-            },
-            dismissButton = {
-                TextButton(onClick = { showCreateDialog = false }) { Text("Abbrechen") }
+        FloatingButtonDesignerDialog(
+            initialCollection = null,
+            mediaThumbnails = mediaThumbnails,
+            onDismiss = { showCreateDialog = false },
+            onConfirm = { draft ->
+                onSaveButtonDraft(draft)
+                showCreateDialog = false
             }
+        )
+    }
+
+    editingCollection?.let { target ->
+        FloatingButtonDesignerDialog(
+            initialCollection = target,
+            mediaThumbnails = mediaThumbnails,
+            onDismiss = { editingCollection = null },
+            onConfirm = { draft ->
+                onSaveButtonDraft(draft)
+                editingCollection = null
+            }
+        )
+    }
+
+    convertingPlaylist?.let { col ->
+        PlaylistToCopiesDialog(
+            sourceTitle = col.name,
+            defaultFolderName = "${col.name}_Kopien",
+            defaultDuplicatePolicy = settings.duplicatePolicy,
+            defaultAutoRepair = settings.fmAutoRepairSources,
+            showSwitchToCopyToggle = true,
+            onConfirm = { opts ->
+                onConvertPlaylistToCopies(col, opts)
+                convertingPlaylist = null
+            },
+            onDismiss = { convertingPlaylist = null }
         )
     }
 }

@@ -10,6 +10,8 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
@@ -27,8 +29,12 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
@@ -37,29 +43,32 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.MediaType
 import com.example.data.SettingsAnchor
-import com.example.ui.components.CreateCollectionDialog
 import com.example.ui.components.CreateTextFileDialog
 import com.example.ui.components.FilePreviewDialog
+import com.example.ui.components.FloatingButtonDesignerDialog
 import com.example.ui.components.FloatingModeSwitcher
 import com.example.ui.components.FloatingPlaylistBar
 import com.example.ui.components.MediaTopBar
 import com.example.ui.components.MusicPlayerBar
+import com.example.ui.components.SourceRecoveryReportDialog
+import com.example.ui.components.StorageAndDuplicatesDialog
 import com.example.ui.components.SwipeBindingConfigDialog
 import com.example.ui.screens.ConfirmDeleteCopyDialog
 import com.example.ui.screens.FileManagerPanel
 import com.example.ui.screens.FirstAssignActionDialog
 import com.example.ui.screens.ImageEditPanel
 import com.example.ui.screens.ImageStageViewer
+import com.example.ui.screens.MarkdownWorkspaceScreen
 import com.example.ui.screens.MediaListPanel
+import com.example.ui.screens.MultiTrackStudioScreen
 import com.example.ui.screens.NowPlayingStage
 import com.example.ui.screens.PlaylistManagerPanel
+import com.example.ui.screens.PrecisionTrimEditorPanel
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SwipeDeckScreen
 import com.example.ui.screens.TextEdgeStrip
-import com.example.ui.screens.TextFullscreenEditor
 import com.example.ui.screens.TrackListPanel
 import com.example.ui.screens.TransparentTextOverlay
-import com.example.ui.screens.TrimEditorPanel
 import com.example.ui.screens.VideoStageViewer
 import com.example.ui.theme.SwipeDeckTheme
 import com.example.viewmodel.HybridContext
@@ -103,6 +112,16 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
     val fmState by viewModel.fmState.collectAsStateWithLifecycle()
+    val studioProject by viewModel.studioProject.collectAsStateWithLifecycle()
+    val studioHistoryFlags by viewModel.studioHistoryFlags.collectAsStateWithLifecycle()
+    val studioExporting by viewModel.studioExporting.collectAsStateWithLifecycle()
+    val recoveryReport by viewModel.recoveryReport.collectAsStateWithLifecycle()
+    val mdOpenTabIds by viewModel.mdOpenTabIds.collectAsStateWithLifecycle()
+    val mdActiveTabId by viewModel.mdActiveTabId.collectAsStateWithLifecycle()
+    val toolsDialogOpen by viewModel.toolsDialogOpen.collectAsStateWithLifecycle()
+    val toolsLoading by viewModel.toolsLoading.collectAsStateWithLifecycle()
+    val storageBreakdown by viewModel.storageBreakdown.collectAsStateWithLifecycle()
+    val duplicateGroups by viewModel.duplicateGroups.collectAsStateWithLifecycle()
     val st = state.stage
 
     // Zero-permission Photo Picker & SAF Launchers
@@ -132,16 +151,39 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         if (uri != null) viewModel.importProfileJsonFromUri(uri)
     }
 
-    // Back gesture hierarchy
+    // Back gesture hierarchy (with optional Double-Back to exit protection)
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
     BackHandler(enabled = true) {
         val handled = viewModel.handleSystemBack()
         if (!handled) {
-            (context as? ComponentActivity)?.finish()
+            if (settings.confirmBeforeExit) {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    (context as? ComponentActivity)?.finish()
+                } else {
+                    lastBackPressMs = now
+                    viewModel.showStatus("Nochmals Zurück zum Beenden drücken")
+                }
+            } else {
+                (context as? ComponentActivity)?.finish()
+            }
         }
     }
 
-    // Auto-Hide timer for player bars on Level 0
-    LaunchedEffect(st.barsVisible, st.interactionNonce, st.level, st.context, st.textOverlayOpen, settings.autoHideSeconds) {
+    // Granular Auto-Hide timer for Level 0 (respects autoHideEnabled + 2..30s delay!)
+    LaunchedEffect(
+        settings.autoHideEnabled,
+        st.barsVisible,
+        st.interactionNonce,
+        st.level,
+        st.context,
+        st.textOverlayOpen,
+        settings.autoHideSeconds
+    ) {
+        if (!settings.autoHideEnabled) {
+            if (!st.barsVisible) viewModel.notifyUserInteraction()
+            return@LaunchedEffect
+        }
         if (st.barsVisible && st.level == 0 && !st.textOverlayOpen && !st.settingsOpen && !st.playlistManagerOpen && st.context != HybridContext.DECK) {
             delay(settings.autoHideSeconds * 1000L)
             viewModel.hideBarsByAutoHide()
@@ -167,7 +209,8 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
     }
 
     val isEditingText = st.textEditorOpen
-    val isInSpecialOverlay = st.settingsOpen || st.playlistManagerOpen || st.audioEditorOpen || isEditingText ||
+    val isInStudio = st.context == HybridContext.STUDIO
+    val isInSpecialOverlay = st.settingsOpen || st.playlistManagerOpen || st.audioEditorOpen || isEditingText || isInStudio ||
         ((st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO) && st.level == 2)
 
     val listSideMarginDp = (settings.trackListMarginCm * 48f).coerceAtLeast(8f).dp
@@ -268,11 +311,14 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                     else -> {
                         val vid = state.currentVideo
                         if (vid != null) {
-                            TrimEditorPanel(
+                            PrecisionTrimEditorPanel(
                                 media = vid,
+                                audioState = state.audioState,
                                 isSaving = st.isEditorSaving,
-                                onPreviewSeek = viewModel::requestVideoSeek,
-                                onSaveTrimCopy = viewModel::saveTrimmedVideoCopy,
+                                onAudioTogglePlay = viewModel::toggleAudioPlayPause,
+                                onAudioSeek = viewModel::seekAudioGlobal,
+                                onSaveAudioTrim = viewModel::saveTrimmedAudioCopy,
+                                onSaveVideoTrim = viewModel::saveTrimmedVideoCopy,
                                 onClose = { viewModel.onTopBarSwipeUp() }
                             )
                         }
@@ -321,22 +367,72 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                             onOpenFile = viewModel::fmOpenFile,
                             onLoadCurrentFolderIntoPlayer = viewModel::fmLoadCurrentFolderIntoPlayer,
                             onSearchChange = viewModel::fmSetSearch,
+                            onTypeFilterChange = viewModel::fmSetTypeFilter,
                             onToggleGridView = { viewModel.updateSettings { it.copy(fmGridView = !it.fmGridView) } },
+                            onUpdateSettings = viewModel::updateSettings,
                             onUpdateSort = { mode, desc, hidden ->
                                 viewModel.updateSettings { it.copy(fmSortMode = mode, fmSortDescending = desc, fmShowHidden = hidden) }
                             },
+                            onToggleBookmarkCurrentDir = viewModel::fmToggleBookmarkCurrentDir,
                             onToggleSelect = viewModel::fmToggleSelect,
                             onSelectAll = viewModel::fmSelectAll,
                             onSelectRange = viewModel::fmSelectRange,
+                            onInvertSelection = viewModel::fmInvertSelection,
+                            onSelectSameType = viewModel::fmSelectSameType,
+                            onToggleDragSelect = viewModel::fmToggleDragSelect,
+                            onLongPressRangeInPane = viewModel::fmLongPressRangeTo,
+                            onSetPathSelectedInPane = viewModel::fmSetPathSelectedInPane,
                             onClearSelection = viewModel::fmClearSelection,
+                            onHistoryBack = viewModel::fmHistoryBack,
+                            onHistoryForward = viewModel::fmHistoryForward,
+                            onNewTab = { viewModel.fmNewTab(openDashboard = true) },
+                            onSelectTab = viewModel::fmSelectTab,
+                            onCloseTab = viewModel::fmCloseTab,
+                            onToggleDashboard = viewModel::fmToggleDashboard,
+                            onOpenDashboardCategory = viewModel::fmOpenDashboardCategory,
+                            onToggleDeepSearch = viewModel::fmToggleDeepSearch,
+                            onSetMinSizeBytes = viewModel::fmSetMinSizeBytes,
+                            onSetMaxAgeDays = viewModel::fmSetMaxAgeDays,
+                            onResetSearchFilters = viewModel::fmResetSearchFilters,
+                            onResolveConflict = viewModel::fmResolveConflict,
+                            onCancelConflict = viewModel::fmCancelConflict,
+                            onOpenZipBrowser = viewModel::fmOpenZipBrowser,
+                            onZipBrowserNavigate = viewModel::fmZipBrowserNavigate,
+                            onZipBrowserToggleSelect = viewModel::fmZipBrowserToggleSelect,
+                            onZipBrowserSelectAllVisible = viewModel::fmZipBrowserSelectAllInPrefix,
+                            onZipBrowserExtractSelected = viewModel::fmZipBrowserExtractSelected,
+                            onZipBrowserExtractAll = viewModel::fmZipBrowserExtractAll,
+                            onCloseZipBrowser = viewModel::fmCloseZipBrowser,
+                            onOpenPropertiesInspector = { viewModel.fmOpenPropertiesInspector() },
+                            onComputeInspectorChecksums = viewModel::fmComputeInspectorChecksums,
+                            onClosePropertiesInspector = viewModel::fmClosePropertiesInspector,
+                            onCopyStatus = viewModel::showStatus,
                             onCopySelected = viewModel::fmCopySelected,
                             onCutSelected = viewModel::fmCutSelected,
                             onPasteHere = viewModel::fmPasteHere,
                             onClearClipboard = viewModel::fmClearClipboard,
                             onDeleteSelected = viewModel::fmDeleteSelected,
+                            onRestoreSelectedFromTrash = viewModel::fmRestoreSelectedFromTrash,
+                            onEmptyTrash = viewModel::fmEmptyTrash,
                             onRenameSelected = viewModel::fmRename,
+                            onBatchRenameSelected = viewModel::fmBatchRenameSelected,
                             onCreateFolder = viewModel::fmCreateFolder,
-                            onCreateNote = { viewModel.setCreateTextDialogVisible(true) },
+                            onCreateNewFile = viewModel::fmCreateNewFile,
+                            onConvertM3uToCopies = viewModel::fmConvertM3uToCopies,
+                            onRepairM3uFile = viewModel::fmRepairM3uFile,
+                            onRunGlobalAutoRepair = viewModel::runGlobalAutoSourceRepair,
+                            onZipSelected = viewModel::fmZipSelected,
+                            onUnzipFile = viewModel::fmUnzipFile,
+                            onOpenStorageAndDuplicates = viewModel::openStorageAndDuplicatesTool,
+                            onOpenInMdEditor = viewModel::openDiskFileInMdWorkspace,
+                            onSetActivePane = viewModel::fmSetActivePane,
+                            onNavigateToDirInPane = { pane, dir -> viewModel.fmNavigateToInPane(pane, dir) },
+                            onNavigateUpInPane = viewModel::fmNavigateUpInPane,
+                            onToggleSelectInPane = viewModel::fmToggleSelectInPane,
+                            onCopyAcrossPanes = viewModel::fmCopyAcrossPanes,
+                            onMoveAcrossPanes = viewModel::fmMoveAcrossPanes,
+                            onSwapPanes = viewModel::fmSwapPanes,
+                            onSyncOtherPane = viewModel::fmSyncOtherPane,
                             onShareFile = { file ->
                                 viewModel.buildShareIntent(file)?.let { intent ->
                                     runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Teilen")) }
@@ -385,6 +481,40 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                         onSeekAudio = viewModel::seekAudio
                     )
                 }
+            }
+
+            HybridContext.STUDIO -> {
+                MultiTrackStudioScreen(
+                    project = studioProject,
+                    canUndo = studioHistoryFlags.first,
+                    canRedo = studioHistoryFlags.second,
+                    isExporting = studioExporting,
+                    allFiles = state.allFiles,
+                    collections = state.collections,
+                    filesByCollectionId = state.filesByCollectionId,
+                    onInsertFile = viewModel::studioInsertFile,
+                    onInsertQuickText = viewModel::studioInsertQuickText,
+                    onAddTrack = viewModel::studioAddTrack,
+                    onRemoveTrack = viewModel::studioRemoveTrack,
+                    onToggleTrackMute = viewModel::studioToggleTrackMute,
+                    onToggleTrackHidden = viewModel::studioToggleTrackHidden,
+                    onSplitClip = viewModel::studioSplitClip,
+                    onDuplicateClip = viewModel::studioDuplicateClip,
+                    onDeleteClip = viewModel::studioDeleteClip,
+                    onMoveClip = viewModel::studioMoveClip,
+                    onTrimClip = viewModel::studioTrimClip,
+                    onUpdateClip = viewModel::studioUpdateClip,
+                    onRenameProject = viewModel::studioRenameProject,
+                    onUndo = viewModel::studioUndo,
+                    onRedo = viewModel::studioRedo,
+                    onSaveProject = viewModel::studioSaveProject,
+                    onExportAudioMix = viewModel::studioExportAudioMix,
+                    onExportCompositeFrame = viewModel::studioExportCompositeFrame,
+                    onImportFiles = {
+                        openDocumentsLauncher.launch(arrayOf("audio/*", "video/*", "image/*", "text/*", "application/json"))
+                    },
+                    onBack = { viewModel.switchToMode("IMAGE") }
+                )
             }
         }
 
@@ -454,9 +584,37 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         }
 
         // =====================================================================
-        // 4. TOP CONTEXT BAR (Bild / Video / Text — auto-hides on Level 0)
+        // GRANULAR AUTO-HIDE STATE (Per-Target Visibility + Smooth Idle Opacity)
         // =====================================================================
-        val showTopBar = !isInSpecialOverlay && !st.isZoomed && st.barsVisible &&
+        val isIdleLevel0 = settings.autoHideEnabled && !st.barsVisible &&
+            st.level == 0 && !st.textOverlayOpen && st.context != HybridContext.DECK
+        val idleVanish = settings.autoHideIdleOpacity <= 0.02f
+
+        val playerBarsIdle = isIdleLevel0 && settings.autoHidePlayerBars
+        val floatingIdle = isIdleLevel0 && settings.autoHideFloatingButtons
+        val switcherIdle = isIdleLevel0 && settings.autoHideModeSwitcher
+
+        val playerBarsAlpha by animateFloatAsState(
+            targetValue = if (playerBarsIdle) settings.autoHideIdleOpacity else 1f,
+            animationSpec = tween(260),
+            label = "bars_idle_alpha"
+        )
+        val floatingAlpha by animateFloatAsState(
+            targetValue = if (floatingIdle) settings.autoHideIdleOpacity else 1f,
+            animationSpec = tween(260),
+            label = "floating_idle_alpha"
+        )
+        val switcherAlpha by animateFloatAsState(
+            targetValue = if (switcherIdle) settings.autoHideIdleOpacity else 1f,
+            animationSpec = tween(260),
+            label = "switcher_idle_alpha"
+        )
+
+        // =====================================================================
+        // 4. TOP CONTEXT BAR (Bild / Video / Text — respects autoHidePlayerBars)
+        // =====================================================================
+        val showTopBar = !isInSpecialOverlay && !st.isZoomed &&
+            (!playerBarsIdle || !idleVanish) &&
             ((st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO) && st.level == 0 ||
                 (st.textOverlayOpen && !st.textListOpen))
 
@@ -464,7 +622,9 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
             visible = showTopBar,
             enter = fadeIn() + slideInVertically { -it },
             exit = fadeOut() + slideOutVertically { -it },
-            modifier = Modifier.align(Alignment.TopCenter)
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .alpha(playerBarsAlpha)
         ) {
             val activeTopType = when {
                 st.textOverlayOpen -> MediaType.TEXT
@@ -525,7 +685,7 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         // 5. TIKTOK-STYLE FLOATING PLAYLIST BUTTONS STACK (Right Edge + Aura)
         // =====================================================================
         val showFloatingPlaylists = !isInSpecialOverlay && !st.isZoomed && st.context != HybridContext.DECK &&
-            (st.barsVisible || st.level >= 1 || st.textOverlayOpen)
+            (!floatingIdle || !idleVanish)
 
         val activeMediumCols = state.activeMediumForFloating?.let { m ->
             state.membershipsByFileId[m.id].orEmpty().map { it.id }.toSet()
@@ -538,6 +698,7 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .padding(end = 6.dp)
+                .alpha(floatingAlpha)
         ) {
             FloatingPlaylistBar(
                 playlists = state.collections,
@@ -545,8 +706,10 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                 selectedCount = if (st.level >= 1 || st.textListOpen) st.listSelectedIds.size else 0,
                 settings = settings,
                 onPlaylistTap = viewModel::onFloatingPlaylistTapped,
+                onAddFloatingButton = { viewModel.setCreateCollectionDialogVisible(true) },
                 onHoldForSettings = { viewModel.openSettings(SettingsAnchor.PLAYLISTS) },
-                onOffsetSaved = viewModel::saveFloatingPlaylistOffset
+                onOffsetSaved = viewModel::saveFloatingPlaylistOffset,
+                onUserInteraction = viewModel::notifyUserInteraction
             )
         }
 
@@ -554,10 +717,12 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         // 6. OPTIONAL FLOATING MODE SWITCHER (Left Edge, draggable)
         // =====================================================================
         val showSwitcher = settings.showMediaSwitcherBar && !isInSpecialOverlay && !st.isZoomed &&
-            (st.barsVisible || st.level >= 1 || st.context == HybridContext.DECK)
+            (!switcherIdle || !idleVanish)
 
         val switcherActiveKey = when {
             st.settingsOpen -> "SETTINGS"
+            st.textEditorOpen -> "MD"
+            st.context == HybridContext.STUDIO -> "STUDIO"
             st.context == HybridContext.AUDIO && st.level == 2 -> "FILES"
             st.textOverlayOpen -> "TEXT"
             st.context == HybridContext.VIDEO -> "VIDEO"
@@ -573,13 +738,18 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
             modifier = Modifier
                 .align(Alignment.CenterStart)
                 .padding(start = 10.dp)
+                .alpha(switcherAlpha)
         ) {
             FloatingModeSwitcher(
                 activeMode = switcherActiveKey,
                 savedOffsetX = settings.switcherOffsetX,
                 savedOffsetY = settings.switcherOffsetY,
+                locked = settings.floatingButtonsLocked,
+                snapToGrid = settings.floatingSnapToGrid,
+                showDragNameBadge = settings.showDragNameBadge,
                 onSelectMode = viewModel::switchToMode,
-                onOffsetSaved = viewModel::saveSwitcherOffset
+                onOffsetSaved = viewModel::saveSwitcherOffset,
+                onUserInteraction = viewModel::notifyUserInteraction
             )
         }
 
@@ -587,13 +757,15 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         // 7. PERMANENT BOTTOM MUSIC PLAYER BAR (Always reachable!)
         // =====================================================================
         val showMusicBar = !isInSpecialOverlay && !st.isZoomed &&
-            (st.barsVisible || st.level >= 1 || st.context == HybridContext.DECK)
+            (!playerBarsIdle || !idleVanish)
 
         AnimatedVisibility(
             visible = showMusicBar,
             enter = fadeIn() + slideInVertically { it },
             exit = fadeOut() + slideOutVertically { it },
-            modifier = Modifier.align(Alignment.BottomCenter)
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .alpha(playerBarsAlpha)
         ) {
             MusicPlayerBar(
                 audioState = state.audioState,
@@ -620,24 +792,39 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         // =====================================================================
         if (st.audioEditorOpen) {
             state.currentAudio?.let { track ->
-                TrimEditorPanel(
+                PrecisionTrimEditorPanel(
                     media = track,
+                    audioState = state.audioState,
                     isSaving = st.isEditorSaving,
-                    onPreviewSeek = { viewModel.seekAudioGlobal(it) },
-                    onSaveTrimCopy = viewModel::saveTrimmedAudioCopy,
+                    onAudioTogglePlay = viewModel::toggleAudioPlayPause,
+                    onAudioSeek = viewModel::seekAudioGlobal,
+                    onSaveAudioTrim = viewModel::saveTrimmedAudioCopy,
+                    onSaveVideoTrim = viewModel::saveTrimmedVideoCopy,
                     onClose = viewModel::closeAudioEditor
                 )
             }
         }
 
         if (st.textEditorOpen) {
-            state.currentText?.let { txt ->
-                TextFullscreenEditor(
-                    file = txt,
-                    onSave = viewModel::saveTextDocumentInPlace,
-                    onClose = viewModel::closeTextEditor
-                )
+            val openTabs = mdOpenTabIds.mapNotNull { tabId ->
+                state.texts.firstOrNull { it.id == tabId }
             }
+            MarkdownWorkspaceScreen(
+                openTabs = openTabs,
+                activeTabId = mdActiveTabId,
+                allTextFiles = state.texts,
+                onSelectTab = viewModel::selectMdTab,
+                onCloseTab = viewModel::closeMdTab,
+                onOpenExistingFile = viewModel::openFileInMdWorkspace,
+                onCreateNewNote = viewModel::createMdNoteInWorkspace,
+                onSaveTab = viewModel::saveMdTabContent,
+                onOpenOrCreateWikiLink = viewModel::openOrCreateWikiLink,
+                onOpenExplorer = {
+                    viewModel.closeTextEditor()
+                    viewModel.openFileManager()
+                },
+                onClose = viewModel::closeTextEditor
+            )
         }
 
         if (st.settingsOpen && !st.playlistManagerOpen) {
@@ -646,6 +833,8 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                 anchor = st.settingsAnchor,
                 onUpdateSettings = viewModel::updateSettings,
                 onOpenPlaylistManager = viewModel::openPlaylistManager,
+                onResetFloatingPositions = viewModel::resetAllFloatingButtonPositions,
+                onRunGlobalAutoRepair = viewModel::runGlobalAutoSourceRepair,
                 onExportProfileJson = { exportProfileLauncher.launch("swipedeck_profil.json") },
                 onImportProfileJson = { importProfileLauncher.launch(arrayOf("application/json", "text/plain")) },
                 onBack = viewModel::closeSettings
@@ -655,11 +844,15 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         if (st.playlistManagerOpen) {
             PlaylistManagerPanel(
                 playlists = state.collections,
-                onCreatePlaylist = viewModel::createPlaylist,
+                mediaThumbnails = state.images + state.videos,
+                settings = settings,
+                onSaveButtonDraft = viewModel::saveFloatingButtonDraft,
                 onToggleFloating = viewModel::togglePlaylistFloating,
                 onChangeAction = viewModel::updatePlaylistAction,
                 onUpdateFolder = viewModel::updatePlaylistFolder,
                 onUpdateColor = viewModel::updatePlaylistColor,
+                onConvertPlaylistToCopies = viewModel::convertPlaylistCollectionToCopies,
+                onRunGlobalAutoRepair = viewModel::runGlobalAutoSourceRepair,
                 onDeletePlaylist = viewModel::deletePlaylistById,
                 onBack = viewModel::closePlaylistManager
             )
@@ -716,9 +909,14 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
     }
 
     if (state.showCreateCollectionDialog) {
-        CreateCollectionDialog(
+        FloatingButtonDesignerDialog(
+            initialCollection = null,
+            mediaThumbnails = state.images + state.videos,
             onDismiss = { viewModel.setCreateCollectionDialogVisible(false) },
-            onCreate = viewModel::createCollection
+            onConfirm = { draft ->
+                viewModel.saveFloatingButtonDraft(draft)
+                viewModel.setCreateCollectionDialogVisible(false)
+            }
         )
     }
 
@@ -753,6 +951,26 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
             onSaveText = { updated -> viewModel.saveTextDocument(file, updated) },
             onRenameFile = { newName -> viewModel.renameFile(file, newName) },
             onDeleteFile = { viewModel.deleteFile(file) }
+        )
+    }
+
+    recoveryReport?.let { report ->
+        SourceRecoveryReportDialog(
+            report = report,
+            onOpenOutputFolder = { dir -> viewModel.openFolderInExplorer(dir) },
+            onDismiss = viewModel::dismissRecoveryReport
+        )
+    }
+
+    if (toolsDialogOpen) {
+        StorageAndDuplicatesDialog(
+            breakdown = storageBreakdown,
+            duplicates = duplicateGroups,
+            isLoading = toolsLoading,
+            onRefresh = viewModel::refreshStorageAndDuplicatesTool,
+            onMoveDuplicatesToTrash = viewModel::fmMoveDuplicatesToTrash,
+            onOpenFile = { file -> viewModel.fmOpenFile(file) },
+            onDismiss = viewModel::closeStorageAndDuplicatesTool
         )
     }
 }
