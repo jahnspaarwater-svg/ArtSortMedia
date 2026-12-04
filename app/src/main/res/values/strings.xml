@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">SwipeDeck</string>
+    <string name="tab_swipe">Sortier-Deck</string>
+    <string name="tab_explorer">Dateiexplorer</string>
+    <string name="tab_collections">Ordner &amp; Listen</string>
+    <string name="mode_focus">Fokus</string>
+    <string name="mode_parallel">Parallel 4×1</string>
+    <string name="media_all">Alle</string>
+    <string name="media_image">Bilder</string>
+    <string name="media_video">Videos</string>
+    <string name="media_audio">Audio</string>
+    <string name="media_text">Text</string>
+    <string name="action_import_files">Dateien importieren</string>
+    <string name="action_import_media">Fotos &amp; Videos</string>
+    <string name="action_import_folder">Ordner verknüpfen</string>
+    <string name="action_undo">Rückgängig</string>
+    <string name="action_new_collection">Neu</string>
+    <string name="action_swipe_config">Swipe-Ziele</string>
+    <string name="collection_type_folder">Ordner</string>
+    <string name="collection_type_playlist">Playlist</string>
+    <string name="empty_deck_title">Alles einsortiert!</string>
+    <string name="empty_deck_subtitle">Importiere weitere Dateien oder setze den Filter zurück, um weiter zu sortieren.</string>
+    <string name="empty_explorer_title">Keine Dateien gefunden</string>
+    <string name="empty_explorer_subtitle">Importiere lokale Dateien, Fotos, Videos, Musik oder ganze Ordner über die Buttons oben.</string>
+</resources>

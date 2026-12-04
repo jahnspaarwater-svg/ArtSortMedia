@@ -1,0 +1,6 @@
+{
+  "name": "SwipeDeck",
+  "description": "Dateiexplorer und paralleler Multimedia-Swipe-Sortierer für Videos, Bilder, Audio und Text mit schwebenden Ordner- und Playlist-Buttons.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
