@@ -49,6 +49,9 @@ interface SwipeDeckDao {
     @Query("UPDATE media_files SET textPreview = :newText, sizeBytes = :sizeBytes, lastModified = :modified WHERE id = :fileId")
     suspend fun updateTextContent(fileId: Long, newText: String, sizeBytes: Long, modified: Long)
 
+    @Query("UPDATE media_files SET tagsCsv = :tagsCsv, metadataNote = :note, metadataRating = :rating, lastModified = :modified WHERE id = :fileId")
+    suspend fun updateFileMetadata(fileId: Long, tagsCsv: String, note: String, rating: Int, modified: Long)
+
     @Query("DELETE FROM media_files WHERE id = :fileId")
     suspend fun deleteFileById(fileId: Long)
 

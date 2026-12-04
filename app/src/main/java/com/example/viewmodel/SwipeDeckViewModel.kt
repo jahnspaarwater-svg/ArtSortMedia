@@ -8,13 +8,17 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.AppSettings
 import com.example.data.AssignmentAction
+import com.example.data.BatchNoteMode
+import com.example.data.BatchTagMode
 import com.example.data.CollectionKind
 import com.example.data.CollectionWithCount
 import com.example.data.DeckViewMode
 import com.example.data.DuplicateGroup
 import com.example.data.EditFilter
 import com.example.data.ExplorerSortOrder
+import com.example.data.FileMetadataEngine
 import com.example.data.FileOperations
+import com.example.data.ImageEditOptions
 import com.example.data.MediaCollectionEntity
 import com.example.data.MediaFileEntity
 import com.example.data.MediaRepository
@@ -31,8 +35,10 @@ import com.example.data.SwipeDeckDatabase
 import com.example.data.SwipeDirection
 import com.example.data.TrackType
 import com.example.data.WorkspaceToolsEngine
+import androidx.compose.ui.geometry.Offset
 import com.example.media.AudioPlaybackState
 import com.example.media.AudioPlayerController
+import com.example.ui.components.ActiveContextMenuRequest
 import com.example.ui.components.FloatingButtonDraft
 import com.example.ui.components.PlaylistToCopiesOptions
 import com.example.ui.screens.AudioTrimOptions
@@ -50,6 +56,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -228,6 +235,8 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     val studioHistoryFlags: StateFlow<Pair<Boolean, Boolean>> = _studioHistoryFlags.asStateFlow()
     private val _studioExporting = MutableStateFlow(false)
     val studioExporting: StateFlow<Boolean> = _studioExporting.asStateFlow()
+    private val _studioSavedProjectFiles = MutableStateFlow<List<File>>(emptyList())
+    val studioSavedProjectFiles: StateFlow<List<File>> = _studioSavedProjectFiles.asStateFlow()
 
     // Active report dialog for Automatic Missing-Source Repair & Playlist-to-Copies
     private val _recoveryReport = MutableStateFlow<SourceRecoveryReport?>(null)
@@ -248,6 +257,34 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     val storageBreakdown: StateFlow<StorageBreakdown?> = _storageBreakdown.asStateFlow()
     private val _duplicateGroups = MutableStateFlow<List<DuplicateGroup>>(emptyList())
     val duplicateGroups: StateFlow<List<DuplicateGroup>> = _duplicateGroups.asStateFlow()
+
+    // Two-Finger-Touch ("Rechtsklick") Context Menu, Quick/Batch Rename & Metadata/Hashtags State
+    private val _contextMenuRequest = MutableStateFlow<ActiveContextMenuRequest?>(null)
+    val contextMenuRequest: StateFlow<ActiveContextMenuRequest?> = _contextMenuRequest.asStateFlow()
+    private val _quickRenameTarget = MutableStateFlow<MediaFileEntity?>(null)
+    val quickRenameTarget: StateFlow<MediaFileEntity?> = _quickRenameTarget.asStateFlow()
+    private val _batchRenameTargets = MutableStateFlow<List<MediaFileEntity>>(emptyList())
+    val batchRenameTargets: StateFlow<List<MediaFileEntity>> = _batchRenameTargets.asStateFlow()
+    private val _metadataDialogTargets = MutableStateFlow<List<MediaFileEntity>>(emptyList())
+    val metadataDialogTargets: StateFlow<List<MediaFileEntity>> = _metadataDialogTargets.asStateFlow()
+    private val _recentRenamePrefixes = MutableStateFlow<List<String>>(emptyList())
+    val recentRenamePrefixes: StateFlow<List<String>> = _recentRenamePrefixes.asStateFlow()
+
+    val allLibraryHashtags: StateFlow<List<String>> = repository.allFiles
+        .map { files ->
+            files.flatMap { FileMetadataEngine.parseTagsCsv(it.tagsCsv) }
+                .groupingBy { it.lowercase() }
+                .eachCount()
+                .entries
+                .sortedByDescending { it.value }
+                .map { entry ->
+                    files.asSequence()
+                        .flatMap { FileMetadataEngine.parseTagsCsv(it.tagsCsv).asSequence() }
+                        .firstOrNull { it.equals(entry.key, ignoreCase = true) }
+                        ?: entry.key
+                }
+        }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
     private val dbSnapshotFlow = combine(
         repository.allFiles,
@@ -347,6 +384,7 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                 }
                 refreshFileManager()
             }
+            refreshStudioProjectList()
         }
     }
 
@@ -1050,11 +1088,11 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     // NON-DESTRUCTIVE EDITORS (Image / Audio / Video / Text)
     // =========================================================================
 
-    fun saveEditedImageCopy(rotation: Float, filter: EditFilter, brightness: Float) {
+    fun saveEditedImageCopy(options: ImageEditOptions) {
         val image = uiState.value.currentImage ?: return
         stageFlow.update { it.copy(isEditorSaving = true) }
         viewModelScope.launch {
-            val res = repository.saveEditedImageCopy(image, rotation, filter, brightness)
+            val res = repository.saveEditedImageCopy(image, options)
             stageFlow.update { it.copy(isEditorSaving = false, level = 0) }
             res.onSuccess { saved ->
                 showStatus("Kopie gespeichert: ${saved.name}")
@@ -1075,7 +1113,11 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                 endMs = options.endMs,
                 fadeInMs = options.fadeInMs,
                 fadeOutMs = options.fadeOutMs,
-                gain = options.gain
+                gain = options.gain,
+                normalize = options.normalize,
+                reverse = options.reverse,
+                speed = options.speed,
+                bassBoost = options.bassBoost
             )
             stageFlow.update { it.copy(isEditorSaving = false, audioEditorOpen = false) }
             res.onSuccess { saved ->
@@ -1103,6 +1145,52 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                 refreshFileManager()
             }.onFailure { err ->
                 showStatus("Video-Trim fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun splitCurrentMediaAtPlayhead(isAudio: Boolean, splitMs: Long) {
+        val source = if (isAudio) uiState.value.currentAudio else uiState.value.currentVideo
+        if (source == null) return
+        stageFlow.update { it.copy(isEditorSaving = true) }
+        viewModelScope.launch {
+            val res = repository.splitMediaAtPlayhead(source, splitMs)
+            stageFlow.update { it.copy(isEditorSaving = false) }
+            res.onSuccess { (part1, part2) ->
+                showStatus("In 2 Teile geteilt: ${part1.name} & ${part2.name}")
+                refreshFileManager()
+            }.onFailure { err ->
+                showStatus("Teilen fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun extractCurrentVideoSnapshot(timeMs: Long) {
+        val video = uiState.value.currentVideo ?: return
+        stageFlow.update { it.copy(isEditorSaving = true) }
+        viewModelScope.launch {
+            val res = repository.saveVideoFrameSnapshot(video, timeMs)
+            stageFlow.update { it.copy(isEditorSaving = false) }
+            res.onSuccess { saved ->
+                showStatus("Standbild gespeichert: ${saved.name}")
+                refreshFileManager()
+            }.onFailure { err ->
+                showStatus("Standbild fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun extractCurrentVideoAudio(startMs: Long, endMs: Long) {
+        val video = uiState.value.currentVideo ?: return
+        stageFlow.update { it.copy(isEditorSaving = true) }
+        viewModelScope.launch {
+            val res = repository.extractAudioFromVideo(video, startMs, endMs)
+            stageFlow.update { it.copy(isEditorSaving = false) }
+            res.onSuccess { saved ->
+                showStatus("Tonspur extrahiert: ${saved.name}")
+                refreshFileManager()
+            }.onFailure { err ->
+                showStatus(err.message ?: "Tonspur-Extraktion fehlgeschlagen")
             }
         }
     }
@@ -2394,6 +2482,10 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     fun handleSystemBack(): Boolean {
         val st = stageFlow.value
         return when {
+            _contextMenuRequest.value != null -> { dismissContextMenu(); true }
+            _metadataDialogTargets.value.isNotEmpty() -> { dismissMetadataDialog(); true }
+            _batchRenameTargets.value.isNotEmpty() -> { dismissBatchRename(); true }
+            _quickRenameTarget.value != null -> { dismissQuickRename(); true }
             st.pendingFirstAssign != null -> { dismissFirstAssignDialog(); true }
             st.pendingDeleteCopy != null -> { dismissDeleteCopyDialog(); true }
             st.playlistManagerOpen -> { closePlaylistManager(); true }
@@ -2470,13 +2562,31 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         commitStudioEdit(MultiTrackEngine.toggleTrackHidden(_studioProject.value, trackId))
     }
 
+    fun studioToggleTrackLock(trackId: String) {
+        commitStudioEdit(MultiTrackEngine.toggleTrackLock(_studioProject.value, trackId))
+    }
+
+    fun studioToggleTrackSolo(trackId: String) {
+        commitStudioEdit(MultiTrackEngine.toggleTrackSolo(_studioProject.value, trackId))
+    }
+
+    fun studioApplyAutoDucking() {
+        val (updated, duckedCount) = MultiTrackEngine.applyAutoDucking(_studioProject.value)
+        if (duckedCount > 0) {
+            commitStudioEdit(updated)
+            showStatus("Auto-Ducking: $duckedCount Musik-Clips auf 35% abgesenkt")
+        } else {
+            showStatus("Mindestens 2 Audio-Spuren mit Clips für Auto-Ducking nötig")
+        }
+    }
+
     fun studioSplitClip(clipId: String, playheadMs: Long) {
         val updated = MultiTrackEngine.splitClipAt(_studioProject.value, clipId, playheadMs)
         if (updated != _studioProject.value) {
             commitStudioEdit(updated)
             showStatus("Clip am Playhead geteilt")
         } else {
-            showStatus("Playhead innerhalb des Clips positionieren")
+            showStatus("Playhead innerhalb eines entsperrten Clips positionieren")
         }
     }
 
@@ -2490,12 +2600,21 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun studioDeleteClip(clipId: String) {
-        commitStudioEdit(MultiTrackEngine.deleteClip(_studioProject.value, clipId))
-        showStatus("Clip gelöscht")
+        val updated = MultiTrackEngine.deleteClip(_studioProject.value, clipId)
+        if (updated != _studioProject.value) {
+            commitStudioEdit(updated)
+            showStatus("Clip gelöscht")
+        } else {
+            showStatus("Spur ist gesperrt")
+        }
     }
 
     fun studioMoveClip(clipId: String, newStartMs: Long, targetTrackId: String?) {
         commitStudioEdit(MultiTrackEngine.moveClip(_studioProject.value, clipId, newStartMs, targetTrackId))
+    }
+
+    fun studioMoveClipWithSnap(clipId: String, newStartMs: Long, targetTrackId: String?, magneticSnap: Boolean) {
+        commitStudioEdit(MultiTrackEngine.moveClip(_studioProject.value, clipId, newStartMs, targetTrackId, magneticSnap))
     }
 
     fun studioTrimClip(clipId: String, newStartMs: Long, newDurationMs: Long) {
@@ -2527,6 +2646,39 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
         showStatus("Studio: Wiederholt")
     }
 
+    fun refreshStudioProjectList() {
+        viewModelScope.launch {
+            val files = withContext(Dispatchers.IO) {
+                MultiTrackEngine.listSavedProjects(workspaceRoot)
+            }
+            _studioSavedProjectFiles.value = files
+        }
+    }
+
+    fun studioLoadProjectFile(file: File) {
+        viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) { MultiTrackEngine.loadProjectFile(file) }
+            if (loaded != null) {
+                studioUndoStack.clear()
+                studioRedoStack.clear()
+                _studioHistoryFlags.value = false to false
+                _studioProject.value = loaded
+                showStatus("Projekt geladen: „${loaded.title}“")
+            } else {
+                showStatus("Projektdatei konnte nicht geladen werden")
+            }
+        }
+    }
+
+    fun studioCreateNewProject(title: String) {
+        studioUndoStack.clear()
+        studioRedoStack.clear()
+        _studioHistoryFlags.value = false to false
+        val fresh = StudioProject(title = title.ifBlank { "Neues Studio-Projekt" })
+        _studioProject.value = fresh
+        studioSaveProject()
+    }
+
     fun studioSaveProject() {
         val proj = _studioProject.value
         viewModelScope.launch {
@@ -2534,6 +2686,7 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
                 runCatching { MultiTrackEngine.saveProjectToDisk(workspaceRoot, proj) }.getOrNull()
             }
             if (savedFile != null) {
+                refreshStudioProjectList()
                 refreshFileManager()
                 showStatus("Gespeichert: StudioProjekte/${savedFile.name}")
             } else {
@@ -2692,8 +2845,471 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun renameFile(file: MediaFileEntity, newName: String) {
         viewModelScope.launch {
-            repository.renameFile(file.id, newName)
-            showStatus("Umbenannt in „$newName“")
+            repository.renameFile(file.id, newName).onSuccess { updated ->
+                showStatus("Umbenannt in „${updated.name}“")
+                refreshFileManager()
+            }.onFailure { err ->
+                showStatus("Umbenennen fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    // =========================================================================
+    // TWO-FINGER-TOUCH ("RECHTSKLICK") CONTEXT MENU & QUICK PRE-SORT RENAME
+    // =========================================================================
+
+    fun onTwoFingerTapAt(anchorOffset: Offset) {
+        if (!settings.value.twoFingerContextMenuEnabled) return
+        val state = uiState.value
+        val st = state.stage
+        // Skip if a full-screen editor or settings overlay is covering the stage
+        if (st.settingsOpen || st.playlistManagerOpen || st.audioEditorOpen || st.textEditorOpen || st.context == HybridContext.STUDIO) {
+            return
+        }
+        if ((st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO) && st.level == 2) {
+            return
+        }
+
+        // 1. File Explorer (CX Pro): open menu for ALL selected disk files!
+        if (st.context == HybridContext.AUDIO && st.level == 2) {
+            val selectedDiskFiles = activeFmSelectedFiles().filter { it.isFile }
+            if (selectedDiskFiles.isEmpty()) {
+                showStatus("Zuerst eine oder mehrere Dateien markieren, dann 2-Finger-Touch")
+                return
+            }
+            val matchedEntities = selectedDiskFiles.map { diskTarget ->
+                val uriStr = Uri.fromFile(diskTarget).toString()
+                state.allFiles.firstOrNull { it.uriString == uriStr }
+                    ?: MediaFileEntity(
+                        id = -kotlin.math.abs(diskTarget.absolutePath.hashCode().toLong()).coerceAtLeast(1L),
+                        uriString = uriStr,
+                        name = diskTarget.name,
+                        mediaType = FileOperations.classifyFile(diskTarget) ?: MediaType.TEXT,
+                        mimeType = "*/*",
+                        sizeBytes = diskTarget.length(),
+                        folderPath = diskTarget.parentFile?.absolutePath ?: workspaceRoot.absolutePath,
+                        lastModified = diskTarget.lastModified()
+                    )
+            }
+            _contextMenuRequest.value = ActiveContextMenuRequest(
+                files = matchedEntities,
+                anchorOffset = anchorOffset
+            )
+            return
+        }
+
+        // 2. Media Lists (with multi-select support!)
+        if (st.level == 1 || st.textListOpen) {
+            if (st.listSelectedIds.isNotEmpty()) {
+                val selectedEntities = state.allFiles.filter { it.id in st.listSelectedIds }
+                if (selectedEntities.isNotEmpty()) {
+                    _contextMenuRequest.value = ActiveContextMenuRequest(
+                        files = selectedEntities,
+                        anchorOffset = anchorOffset
+                    )
+                    return
+                }
+            }
+        }
+
+        // 3. 4x Parallel Swipe Deck / Focus Deck (supports multiple selected cards!)
+        if (st.context == HybridContext.DECK) {
+            val selectedCards = state.parallelSelectedIds.mapNotNull { selId ->
+                state.allFiles.firstOrNull { it.id == selId }
+            }
+            val deckTargets = if (selectedCards.isNotEmpty()) {
+                selectedCards
+            } else {
+                listOfNotNull(
+                    state.focusMediaFilter?.let { filter ->
+                        state.unsortedByType[filter]?.firstOrNull()
+                    } ?: state.unsortedFiles.firstOrNull()
+                        ?: state.activeMediumForFloating
+                )
+            }
+            if (deckTargets.isNotEmpty()) {
+                _contextMenuRequest.value = ActiveContextMenuRequest(
+                    files = deckTargets,
+                    anchorOffset = anchorOffset
+                )
+            } else {
+                showStatus("Keine aktive Datei für das Kontextmenü")
+            }
+            return
+        }
+
+        // 4. Fullscreen Viewer (Bild / Video / Audio NowPlaying / Text Overlay)
+        val activeFile = state.activeMediumForFloating
+        if (activeFile != null) {
+            _contextMenuRequest.value = ActiveContextMenuRequest(
+                files = listOf(activeFile),
+                anchorOffset = anchorOffset
+            )
+        } else {
+            showStatus("Keine aktive Datei ausgewählt")
+        }
+    }
+
+    fun openContextMenuForFile(
+        file: MediaFileEntity,
+        anchorOffset: Offset = Offset.Zero
+    ) {
+        _contextMenuRequest.value = ActiveContextMenuRequest(listOf(file), anchorOffset)
+    }
+
+    fun openContextMenuForCurrent(anchorOffset: Offset = Offset.Zero) {
+        val active = uiState.value.activeMediumForFloating ?: run {
+            showStatus("Keine aktive Datei ausgewählt")
+            return
+        }
+        _contextMenuRequest.value = ActiveContextMenuRequest(listOf(active), anchorOffset)
+    }
+
+    fun dismissContextMenu() {
+        _contextMenuRequest.value = null
+    }
+
+    fun openRenameForFiles(files: List<MediaFileEntity>) {
+        _contextMenuRequest.value = null
+        if (files.isEmpty()) return
+        if (files.size == 1) {
+            _quickRenameTarget.value = files.first()
+        } else {
+            _batchRenameTargets.value = files
+        }
+    }
+
+    fun openQuickRenameForFile(file: MediaFileEntity) {
+        _contextMenuRequest.value = null
+        _quickRenameTarget.value = file
+    }
+
+    fun openQuickRenameForCurrent() {
+        val active = uiState.value.activeMediumForFloating ?: return
+        _quickRenameTarget.value = active
+    }
+
+    fun dismissQuickRename() {
+        _quickRenameTarget.value = null
+    }
+
+    fun dismissBatchRename() {
+        _batchRenameTargets.value = emptyList()
+    }
+
+    fun confirmBatchRename(
+        files: List<MediaFileEntity>,
+        prefix: String,
+        suffix: String,
+        findText: String,
+        replaceText: String,
+        addCounter: Boolean
+    ) {
+        _batchRenameTargets.value = emptyList()
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            var renamedCount = 0
+            files.forEachIndexed { idx, file ->
+                val hasExt = file.name.contains('.') && !file.name.startsWith('.')
+                val ext = if (hasExt) "." + file.name.substringAfterLast('.') else ""
+                var stem = if (hasExt) file.name.substringBeforeLast('.') else file.name
+                if (findText.isNotEmpty()) {
+                    stem = stem.replace(findText, replaceText, ignoreCase = false)
+                }
+                val counterStr = if (addCounter) "_%02d".format(idx + 1) else ""
+                val cleanStem = "$prefix$stem$suffix$counterStr"
+                    .trim()
+                    .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                    .ifBlank { stem }
+                val nextName = "$cleanStem$ext"
+                if (nextName == file.name) return@forEachIndexed
+
+                val ok = if (file.id > 0L) {
+                    repository.renameFile(file.id, nextName).isSuccess
+                } else {
+                    val src = FileMetadataEngine.resolveDiskFile(file.uriString)
+                    if (src != null) {
+                        val res = FileOperations.renameFile(src, nextName)
+                        res.onSuccess { renamed -> FileMetadataEngine.renameSidecarKey(src, renamed) }
+                        res.isSuccess
+                    } else false
+                }
+                if (ok) renamedCount++
+            }
+            refreshFileManager()
+            showStatus("$renamedCount von ${files.size} Dateien umbenannt")
+        }
+    }
+
+    fun openMetadataDialogForFiles(files: List<MediaFileEntity>) {
+        _contextMenuRequest.value = null
+        if (files.isEmpty()) return
+        // Refresh from latest uiState snapshot so tags/notes are always current
+        val byId = uiState.value.allFiles.associateBy { it.id }
+        val resolved = files.map { f -> if (f.id > 0L) (byId[f.id] ?: f) else f }
+        _metadataDialogTargets.value = resolved
+    }
+
+    fun dismissMetadataDialog() {
+        _metadataDialogTargets.value = emptyList()
+    }
+
+    fun applyMetadataToFiles(
+        files: List<MediaFileEntity>,
+        tags: List<String>,
+        tagMode: BatchTagMode,
+        noteText: String,
+        noteMode: BatchNoteMode,
+        ratingOverride: Int?,
+        writeIntoDiskFiles: Boolean
+    ) {
+        _metadataDialogTargets.value = emptyList()
+        if (files.isEmpty()) return
+        viewModelScope.launch {
+            val (updated, diskWritten) = repository.applyMetadataToFiles(
+                files = files,
+                inputTags = tags,
+                tagMode = tagMode,
+                inputNote = noteText,
+                noteMode = noteMode,
+                ratingOverride = ratingOverride,
+                writeIntoDiskFiles = writeIntoDiskFiles
+            )
+            val diskInfo = if (writeIntoDiskFiles && diskWritten > 0) " (inkl. Datei-Metadaten)" else ""
+            showStatus(
+                if (updated == 1) "Metadaten & #Tags gespeichert$diskInfo"
+                else "Metadaten & #Tags in $updated Dateien gespeichert$diskInfo"
+            )
+        }
+    }
+
+    fun confirmQuickRename(
+        file: MediaFileEntity,
+        newFullName: String,
+        assignTarget: MediaCollectionEntity? = null
+    ) {
+        _quickRenameTarget.value = null
+        val stem = newFullName.substringBeforeLast('.').trim()
+        val prefixCandidate = stem.substringBefore('_').substringBefore(' ').trim()
+        if (prefixCandidate.length in 2..16 && !prefixCandidate.matches(Regex("\\d{4}-\\d{2}-\\d{2}"))) {
+            _recentRenamePrefixes.update { prev ->
+                (listOf(prefixCandidate) + prev.filterNot { it.equals(prefixCandidate, ignoreCase = true) }).take(6)
+            }
+        }
+        viewModelScope.launch {
+            val res = if (file.id > 0L) {
+                repository.renameFile(file.id, newFullName)
+            } else {
+                // Disk-only explorer file
+                val src = Uri.parse(file.uriString).path?.let { File(it) }
+                if (src != null && src.exists()) {
+                    FileOperations.renameFile(src, newFullName).map { renamed ->
+                        file.copy(name = renamed.name, uriString = Uri.fromFile(renamed).toString())
+                    }
+                } else Result.failure(IllegalStateException("Datei nicht gefunden"))
+            }
+            res.onSuccess { renamed ->
+                refreshFileManager()
+                if (assignTarget != null && renamed.id > 0L) {
+                    if (assignTarget.assignmentAction == AssignmentAction.UNSET) {
+                        stageFlow.update { it.copy(pendingFirstAssign = PendingFirstAssign(assignTarget, listOf(renamed.id))) }
+                        showStatus("Umbenannt in „${renamed.name}“ — Zuordnungsart wählen")
+                    } else {
+                        val s = settings.value
+                        val msg = repository.assignFilesToCollection(
+                            fileIds = listOf(renamed.id),
+                            collection = assignTarget,
+                            duplicatePolicy = s.duplicatePolicy,
+                            m3uRelative = s.m3uRelative,
+                            markAsSorted = stageFlow.value.context == HybridContext.DECK
+                        )
+                        refreshFileManager()
+                        showStatus("„${renamed.name}“ → $msg")
+                    }
+                } else {
+                    showStatus("Umbenannt in „${renamed.name}“")
+                }
+            }.onFailure { err ->
+                showStatus("Umbenennen fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun contextAssignFilesToCollection(files: List<MediaFileEntity>, playlist: MediaCollectionEntity) {
+        val validIds = files.map { it.id }.filter { it > 0L }
+        if (validIds.isEmpty()) {
+            showStatus("Dateien zuerst in die Mediathek scannen")
+            return
+        }
+        if (validIds.size == 1) {
+            val file = files.first { it.id > 0L }
+            val alreadyIn = uiState.value.membershipsByFileId[file.id].orEmpty().any { it.id == playlist.id }
+            if (alreadyIn) {
+                if (repository.copyExistsInPlaylist(file, playlist)) {
+                    stageFlow.update { it.copy(pendingDeleteCopy = PendingDeleteCopy(playlist, file)) }
+                } else {
+                    viewModelScope.launch {
+                        val msg = repository.unassignFileFromCollection(file.id, playlist, deleteCopyIfPresent = false)
+                        showStatus(msg)
+                        refreshFileManager()
+                    }
+                }
+                return
+            }
+        }
+        if (playlist.assignmentAction == AssignmentAction.UNSET) {
+            stageFlow.update { it.copy(pendingFirstAssign = PendingFirstAssign(playlist, validIds)) }
+        } else {
+            executeBatchAssign(validIds, playlist)
+        }
+    }
+
+    fun jumpToFileFolderInExplorer(file: MediaFileEntity) {
+        val uri = Uri.parse(file.uriString)
+        val diskFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        val targetDir = diskFile?.parentFile?.takeIf { it.exists() && it.isDirectory }
+            ?: File(file.folderPath).takeIf { it.exists() && it.isDirectory }
+            ?: workspaceRoot
+        openFileManager()
+        fmNavigateToInPane(0, targetDir, pushHistory = true)
+        if (diskFile != null && diskFile.exists()) {
+            _fmState.update { it.copy(selectedPaths = setOf(diskFile.absolutePath), activePane = 0) }
+        }
+        showStatus("Ordner geöffnet: ${targetDir.name}")
+    }
+
+    fun openFileInMatchingEditor(file: MediaFileEntity) {
+        val state = uiState.value
+        when (file.mediaType) {
+            MediaType.IMAGE -> {
+                val idx = state.images.indexOfFirst { it.id == file.id }
+                if (idx >= 0) {
+                    stageFlow.update {
+                        it.copy(
+                            context = HybridContext.IMAGE,
+                            level = 2,
+                            imageIndex = idx,
+                            slideshowRunning = false,
+                            textOverlayOpen = false,
+                            textEditorOpen = false,
+                            audioEditorOpen = false,
+                            settingsOpen = false
+                        )
+                    }
+                }
+            }
+            MediaType.VIDEO -> {
+                val idx = state.videos.indexOfFirst { it.id == file.id }
+                if (idx >= 0) {
+                    stageFlow.update {
+                        it.copy(
+                            context = HybridContext.VIDEO,
+                            level = 2,
+                            videoIndex = idx,
+                            videoPlaying = false,
+                            textOverlayOpen = false,
+                            textEditorOpen = false,
+                            audioEditorOpen = false,
+                            settingsOpen = false
+                        )
+                    }
+                }
+            }
+            MediaType.AUDIO -> {
+                val idx = state.audios.indexOfFirst { it.id == file.id }
+                if (idx >= 0) {
+                    audioPlayer.playTrackAt(idx)
+                    stageFlow.update { it.copy(audioEditorOpen = true, textEditorOpen = false, settingsOpen = false) }
+                }
+            }
+            MediaType.TEXT -> {
+                if (file.id > 0L) openFileInMdWorkspace(file)
+                else Uri.parse(file.uriString).path?.let { openDiskFileInMdWorkspace(File(it)) }
+            }
+        }
+    }
+
+    fun openOrCreateLinkedNoteForMedia(file: MediaFileEntity) {
+        val stem = "${file.name.substringBeforeLast('.')}_Notiz"
+        val existing = uiState.value.texts.firstOrNull {
+            it.name.substringBeforeLast('.').equals(stem, ignoreCase = true)
+        }
+        if (existing != null) {
+            openFileInMdWorkspace(existing)
+            showStatus("Verknüpfte Notiz geöffnet: ${existing.name}")
+            return
+        }
+        val folderName = File(file.folderPath).name.ifBlank { "Workspace" }
+        val body = buildString {
+            appendLine("# ${file.name.substringBeforeLast('.')}")
+            appendLine()
+            appendLine("- **Datei:** `${file.name}`")
+            appendLine("- **Typ:** ${file.mediaType.label}")
+            appendLine("- **Ordner:** $folderName")
+            appendLine()
+            appendLine("## Gedanken & Ideen")
+            appendLine("- ")
+        }
+        viewModelScope.launch {
+            val newId = repository.createLocalTextFile("$stem.md", body, "Texte")
+            _mdOpenTabIds.update { ids -> if (newId in ids) ids else ids + newId }
+            _mdActiveTabId.value = newId
+            stageFlow.update { it.copy(textEditorOpen = true, settingsOpen = false, playlistManagerOpen = false) }
+            refreshFileManager()
+            showStatus("Gedanken-Notiz „$stem.md“ erstellt")
+        }
+    }
+
+    fun insertFileIntoStudioAndOpen(file: MediaFileEntity) {
+        studioInsertFile(file, 0L)
+        switchToMode("STUDIO")
+    }
+
+    fun duplicateFileInLibrary(file: MediaFileEntity) {
+        viewModelScope.launch {
+            repository.duplicateMediaFile(file).onSuccess { copy ->
+                refreshFileManager()
+                showStatus("Dupliziert: ${copy.name}")
+            }.onFailure { err ->
+                showStatus("Duplizieren fehlgeschlagen: ${err.message}")
+            }
+        }
+    }
+
+    fun openPropertiesForMediaFile(file: MediaFileEntity) {
+        val uri = Uri.parse(file.uriString)
+        val diskFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        if (diskFile == null || !diskFile.exists()) {
+            showStatus("${file.name} · ${file.mediaType.label} · ${file.sizeBytes / 1024} KB")
+            return
+        }
+        openFileManager()
+        diskFile.parentFile?.let { fmNavigateToInPane(0, it, pushHistory = true) }
+        fmOpenPropertiesInspector(listOf(diskFile))
+    }
+
+    fun buildShareIntentForMedia(file: MediaFileEntity): Intent? {
+        val uri = Uri.parse(file.uriString)
+        val diskFile = if (uri.scheme == "file" && !uri.path.isNullOrBlank()) File(uri.path!!) else null
+        return if (diskFile != null && diskFile.exists()) buildShareIntent(diskFile) else null
+    }
+
+    fun trashOrDeleteMediaFiles(files: List<MediaFileEntity>) {
+        if (files.isEmpty()) return
+        val activeId = audioPlayer.state.value.activeFileId
+        if (files.any { it.id == activeId }) audioPlayer.stop()
+        viewModelScope.launch {
+            val useTrash = settings.value.fmUseTrash
+            val diskTargets = files.mapNotNull { FileMetadataEngine.resolveDiskFile(it.uriString) }
+            if (useTrash && diskTargets.isNotEmpty()) {
+                FileOperations.moveToTrash(getApplication(), diskTargets)
+            }
+            files.forEach { f ->
+                if (f.id > 0L) repository.deleteFile(f.id)
+            }
+            refreshFileManager()
+            val label = if (files.size == 1) files.first().name else "${files.size} Dateien"
+            showStatus(if (useTrash && diskTargets.isNotEmpty()) "In Papierkorb verschoben: $label" else "Entfernt: $label")
         }
     }
 

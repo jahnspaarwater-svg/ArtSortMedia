@@ -20,6 +20,7 @@ data class StudioTrack(
     val isMuted: Boolean = false,
     val isHidden: Boolean = false,
     val isLocked: Boolean = false,
+    val isSolo: Boolean = false,
     val volume: Float = 1.0f
 )
 
@@ -41,7 +42,13 @@ data class StudioClip(
     val textContent: String = "",
     val textSizeSp: Float = 20f,
     val textBgAlpha: Float = 0.65f,
-    val volume: Float = 1.0f
+    val textColorHex: Long = 0xFFFFFFFFL,
+    val textPositionY: String = "BOTTOM",
+    val volume: Float = 1.0f,
+    val fadeInMs: Long = 0L,
+    val fadeOutMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val colorFilter: EditFilter = EditFilter.NONE
 ) {
     val endMs: Long get() = startMs + durationMs
 }
@@ -333,18 +340,64 @@ object MultiTrackEngine {
     fun toggleTrackHidden(project: StudioProject, trackId: String): StudioProject =
         project.copy(tracks = project.tracks.map { if (it.id == trackId) it.copy(isHidden = !it.isHidden) else it })
 
+    fun toggleTrackLock(project: StudioProject, trackId: String): StudioProject =
+        project.copy(tracks = project.tracks.map { if (it.id == trackId) it.copy(isLocked = !it.isLocked) else it })
+
+    fun toggleTrackSolo(project: StudioProject, trackId: String): StudioProject =
+        project.copy(tracks = project.tracks.map { if (it.id == trackId) it.copy(isSolo = !it.isSolo) else it })
+
+    /**
+     * Returns true if an audio track should be audible (respecting Solo & Mute states).
+     */
+    fun isAudioTrackAudible(project: StudioProject, track: StudioTrack): Boolean {
+        if (track.type != TrackType.AUDIO || track.isMuted) return false
+        val anySolo = project.tracks.any { it.type == TrackType.AUDIO && it.isSolo }
+        return !anySolo || track.isSolo
+    }
+
+    /**
+     * 1-Tap Auto-Ducking: detects clips on secondary speech/FX audio tracks (A2, A3…) and
+     * smoothly lowers overlapping music clips on the primary audio track (A1) to 32% volume with 250ms fades.
+     */
+    fun applyAutoDucking(project: StudioProject): Pair<StudioProject, Int> {
+        val audioTracks = project.tracks.filter { it.type == TrackType.AUDIO }
+        if (audioTracks.size < 2) return project to 0
+        val musicTrackId = audioTracks.first().id
+        val speechTrackIds = audioTracks.drop(1).map { it.id }.toSet()
+        val speechRanges = project.clips
+            .filter { it.trackId in speechTrackIds }
+            .map { it.startMs..it.endMs }
+        if (speechRanges.isEmpty()) return project to 0
+
+        var duckedCount = 0
+        val updatedClips = project.clips.map { clip ->
+            if (clip.trackId == musicTrackId && speechRanges.any { r -> clip.startMs < r.last && clip.endMs > r.first }) {
+                duckedCount++
+                clip.copy(
+                    volume = 0.32f,
+                    fadeInMs = clip.fadeInMs.coerceAtLeast(250L),
+                    fadeOutMs = clip.fadeOutMs.coerceAtLeast(250L)
+                )
+            } else clip
+        }
+        return project.copy(clips = updatedClips) to duckedCount
+    }
+
     fun splitClipAt(project: StudioProject, clipId: String, playheadMs: Long): StudioProject {
         val clip = project.clips.firstOrNull { it.id == clipId } ?: return project
+        val track = project.tracks.firstOrNull { it.id == clip.trackId }
+        if (track?.isLocked == true) return project
         val splitPoint = snapToGrid(playheadMs)
         if (splitPoint <= clip.startMs + 300L || splitPoint >= clip.endMs - 300L) return project
         val firstDur = splitPoint - clip.startMs
         val secondDur = clip.durationMs - firstDur
-        val first = clip.copy(durationMs = firstDur)
+        val first = clip.copy(durationMs = firstDur, fadeOutMs = 0L)
         val second = clip.copy(
             id = "clip_${UUID.randomUUID().toString().take(8)}",
             startMs = splitPoint,
             durationMs = secondDur,
-            sourceOffsetMs = clip.sourceOffsetMs + firstDur
+            sourceOffsetMs = clip.sourceOffsetMs + (firstDur * clip.speed).roundToLong(),
+            fadeInMs = 0L
         )
         return project.copy(
             clips = project.clips.flatMap { if (it.id == clipId) listOf(first, second) else listOf(it) }
@@ -353,6 +406,8 @@ object MultiTrackEngine {
 
     fun duplicateClip(project: StudioProject, clipId: String): Pair<StudioProject, String?> {
         val clip = project.clips.firstOrNull { it.id == clipId } ?: return project to null
+        val track = project.tracks.firstOrNull { it.id == clip.trackId }
+        if (track?.isLocked == true) return project to null
         val copy = clip.copy(
             id = "clip_${UUID.randomUUID().toString().take(8)}",
             startMs = clip.endMs + 200L
@@ -360,19 +415,35 @@ object MultiTrackEngine {
         return project.copy(clips = project.clips + copy) to copy.id
     }
 
-    fun deleteClip(project: StudioProject, clipId: String): StudioProject =
-        project.copy(clips = project.clips.filterNot { it.id == clipId })
+    fun deleteClip(project: StudioProject, clipId: String): StudioProject {
+        val clip = project.clips.firstOrNull { it.id == clipId } ?: return project
+        val track = project.tracks.firstOrNull { it.id == clip.trackId }
+        if (track?.isLocked == true) return project
+        return project.copy(clips = project.clips.filterNot { it.id == clipId })
+    }
 
-    fun moveClip(project: StudioProject, clipId: String, newStartMs: Long, targetTrackId: String? = null): StudioProject {
-        val clamped = snapToGrid(newStartMs.coerceAtLeast(0L))
+    fun moveClip(
+        project: StudioProject,
+        clipId: String,
+        newStartMs: Long,
+        targetTrackId: String? = null,
+        magneticSnap: Boolean = true
+    ): StudioProject {
+        val clip = project.clips.firstOrNull { it.id == clipId } ?: return project
+        val track = project.tracks.firstOrNull { it.id == clip.trackId }
+        if (track?.isLocked == true) return project
+        val snapped = snapToTargets(project, clipId, newStartMs.coerceAtLeast(0L), magneticSnap)
         return project.copy(
             clips = project.clips.map { c ->
-                if (c.id == clipId) c.copy(startMs = clamped, trackId = targetTrackId ?: c.trackId) else c
+                if (c.id == clipId) c.copy(startMs = snapped, trackId = targetTrackId ?: c.trackId) else c
             }
         )
     }
 
     fun trimClip(project: StudioProject, clipId: String, newStartMs: Long, newDurationMs: Long): StudioProject {
+        val clip = project.clips.firstOrNull { it.id == clipId } ?: return project
+        val track = project.tracks.firstOrNull { it.id == clip.trackId }
+        if (track?.isLocked == true) return project
         val safeStart = snapToGrid(newStartMs.coerceAtLeast(0L))
         val safeDur = snapToGrid(newDurationMs.coerceAtLeast(400L))
         return project.copy(
@@ -392,6 +463,25 @@ object MultiTrackEngine {
     fun updateClip(project: StudioProject, clipId: String, transform: (StudioClip) -> StudioClip): StudioProject =
         project.copy(clips = project.clips.map { if (it.id == clipId) transform(it) else it })
 
+    fun snapToTargets(project: StudioProject, excludeClipId: String, rawMs: Long, magneticSnap: Boolean): Long {
+        if (magneticSnap) {
+            val edges = buildList {
+                add(0L)
+                project.clips.forEach { other ->
+                    if (other.id != excludeClipId) {
+                        add(other.startMs)
+                        add(other.endMs)
+                    }
+                }
+            }
+            val nearest = edges.minByOrNull { kotlin.math.abs(it - rawMs) }
+            if (nearest != null && kotlin.math.abs(nearest - rawMs) <= 240L) {
+                return nearest
+            }
+        }
+        return snapToGrid(rawMs)
+    }
+
     fun snapToGrid(ms: Long, stepMs: Long = 100L): Long =
         ((ms.toDouble() / stepMs).roundToLong() * stepMs).coerceAtLeast(0L)
 
@@ -403,13 +493,19 @@ object MultiTrackEngine {
         return file
     }
 
-    fun loadLatestProject(workspaceRoot: File): StudioProject {
+    fun listSavedProjects(workspaceRoot: File): List<File> {
         val dir = File(workspaceRoot, "StudioProjekte")
-        val latest = dir.listFiles { f -> f.isFile && f.name.endsWith(".studio.json") }
-            ?.maxByOrNull { it.lastModified() }
-            ?: return StudioProject()
-        return runCatching { decodeProjectFromJson(latest.readText()) }
-            .getOrDefault(StudioProject())
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".studio.json") }
+            ?.sortedByDescending { it.lastModified() }
+            ?: emptyList()
+    }
+
+    fun loadProjectFile(file: File): StudioProject? =
+        runCatching { decodeProjectFromJson(file.readText()) }.getOrNull()
+
+    fun loadLatestProject(workspaceRoot: File): StudioProject {
+        val latest = listSavedProjects(workspaceRoot).firstOrNull() ?: return StudioProject()
+        return loadProjectFile(latest) ?: StudioProject()
     }
 
     private fun encodeProjectToJson(project: StudioProject): String {
@@ -428,6 +524,7 @@ object MultiTrackEngine {
                     put("isMuted", t.isMuted)
                     put("isHidden", t.isHidden)
                     put("isLocked", t.isLocked)
+                    put("isSolo", t.isSolo)
                     put("volume", t.volume.toDouble())
                 }
             )
@@ -455,7 +552,13 @@ object MultiTrackEngine {
                     put("textContent", c.textContent)
                     put("textSizeSp", c.textSizeSp.toDouble())
                     put("textBgAlpha", c.textBgAlpha.toDouble())
+                    put("textColorHex", c.textColorHex)
+                    put("textPositionY", c.textPositionY)
                     put("volume", c.volume.toDouble())
+                    put("fadeInMs", c.fadeInMs)
+                    put("fadeOutMs", c.fadeOutMs)
+                    put("speed", c.speed.toDouble())
+                    put("colorFilter", c.colorFilter.name)
                 }
             )
         }
@@ -478,6 +581,7 @@ object MultiTrackEngine {
                     isMuted = o.optBoolean("isMuted", false),
                     isHidden = o.optBoolean("isHidden", false),
                     isLocked = o.optBoolean("isLocked", false),
+                    isSolo = o.optBoolean("isSolo", false),
                     volume = o.optDouble("volume", 1.0).toFloat()
                 )
             }
@@ -488,6 +592,7 @@ object MultiTrackEngine {
             for (i in 0 until clipsArr.length()) {
                 val o = clipsArr.optJSONObject(i) ?: continue
                 val mType = runCatching { MediaType.valueOf(o.optString("mediaType", "VIDEO")) }.getOrDefault(MediaType.VIDEO)
+                val cf = runCatching { EditFilter.valueOf(o.optString("colorFilter", "NONE")) }.getOrDefault(EditFilter.NONE)
                 clips += StudioClip(
                     id = o.optString("id", "c_$i"),
                     trackId = o.optString("trackId", "v1"),
@@ -506,7 +611,13 @@ object MultiTrackEngine {
                     textContent = o.optString("textContent", ""),
                     textSizeSp = o.optDouble("textSizeSp", 20.0).toFloat(),
                     textBgAlpha = o.optDouble("textBgAlpha", 0.65).toFloat(),
-                    volume = o.optDouble("volume", 1.0).toFloat()
+                    textColorHex = o.optLong("textColorHex", 0xFFFFFFFFL),
+                    textPositionY = o.optString("textPositionY", "BOTTOM"),
+                    volume = o.optDouble("volume", 1.0).toFloat(),
+                    fadeInMs = o.optLong("fadeInMs", 0L),
+                    fadeOutMs = o.optLong("fadeOutMs", 0L),
+                    speed = o.optDouble("speed", 1.0).toFloat(),
+                    colorFilter = cf
                 )
             }
         }

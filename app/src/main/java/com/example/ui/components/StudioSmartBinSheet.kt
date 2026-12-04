@@ -441,8 +441,8 @@ fun StudioAddTrackDialog(
 }
 
 /**
- * Clip Inspector for fine-tuning selected Video/Image (PiP scale, opacity, track swap),
- * Text (content, font size, background), or Audio (volume, duration).
+ * Pro Clip Inspector for fine-tuning selected Video/Image (PiP scale, opacity, color filter, fades, track swap),
+ * Text (content, font size, color palette, vertical position, background, fades), or Audio (volume, speed, fades).
  */
 @Composable
 fun StudioClipInspectorDialog(
@@ -461,7 +461,15 @@ fun StudioClipInspectorDialog(
     var textContent by remember(clip.id) { mutableStateOf(clip.textContent) }
     var textSizeSp by remember(clip.id) { mutableFloatStateOf(clip.textSizeSp) }
     var textBgAlpha by remember(clip.id) { mutableFloatStateOf(clip.textBgAlpha) }
+    var textColorHex by remember(clip.id) { mutableLongStateOf(clip.textColorHex) }
+    var textPositionY by remember(clip.id) { mutableStateOf(clip.textPositionY) }
     var volume by remember(clip.id) { mutableFloatStateOf(clip.volume) }
+    var fadeInMs by remember(clip.id) { mutableLongStateOf(clip.fadeInMs) }
+    var fadeOutMs by remember(clip.id) { mutableLongStateOf(clip.fadeOutMs) }
+    var speed by remember(clip.id) { mutableFloatStateOf(clip.speed) }
+    var colorFilter by remember(clip.id) { mutableStateOf(clip.colorFilter) }
+
+    val textColorChoices = listOf(0xFFFFFFFFL, 0xFFFFD166L, 0xFFFF8A3DL, 0xFF38BDF8L, 0xFF34D399L, 0xFFF472B6L)
 
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -535,6 +543,20 @@ fun StudioClipInspectorDialog(
 
                 when (clip.mediaType) {
                     MediaType.VIDEO, MediaType.IMAGE -> {
+                        Text("Farbfilter", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            com.example.data.EditFilter.entries.forEach { f ->
+                                FilterChip(
+                                    selected = colorFilter == f,
+                                    onClick = { colorFilter = f },
+                                    label = { Text(f.label, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+
                         Text(
                             text = "Deckkraft: ${(opacity * 100).toInt()}%",
                             style = MaterialTheme.typography.labelMedium,
@@ -588,6 +610,29 @@ fun StudioClipInspectorDialog(
                             maxLines = 4,
                             modifier = Modifier.fillMaxWidth()
                         )
+                        Text("Position", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf("TOP" to "Oben", "CENTER" to "Mitte", "BOTTOM" to "Unten").forEach { (key, lbl) ->
+                                FilterChip(
+                                    selected = textPositionY == key,
+                                    onClick = { textPositionY = key },
+                                    label = { Text(lbl, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
+                        Text("Textfarbe", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            textColorChoices.forEach { hex ->
+                                val sel = textColorHex == hex
+                                Surface(
+                                    onClick = { textColorHex = hex },
+                                    shape = androidx.compose.foundation.shape.CircleShape,
+                                    color = Color(hex),
+                                    border = BorderStroke(if (sel) 2.5.dp else 1.dp, if (sel) accent else Color.White.copy(alpha = 0.25f)),
+                                    modifier = Modifier.size(26.dp)
+                                ) {}
+                            }
+                        }
                         Text("Schriftgröße: ${textSizeSp.toInt()} sp", style = MaterialTheme.typography.labelMedium, color = Color.White)
                         Slider(value = textSizeSp, onValueChange = { textSizeSp = it }, valueRange = 14f..40f)
                         Text("Hintergrund-Deckkraft: ${(textBgAlpha * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = Color.White)
@@ -597,8 +642,40 @@ fun StudioClipInspectorDialog(
                     MediaType.AUDIO -> {
                         Text("Lautstärke: ${(volume * 100).toInt()}%", style = MaterialTheme.typography.labelMedium, color = Color.White)
                         Slider(value = volume, onValueChange = { volume = it }, valueRange = 0f..1.5f)
+                        Text("Wiedergabe-Tempo: ${speed}×", style = MaterialTheme.typography.labelMedium, color = Color.White)
+                        Row(
+                            modifier = Modifier.horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { sp ->
+                                FilterChip(
+                                    selected = kotlin.math.abs(speed - sp) < 0.02f,
+                                    onClick = { speed = sp },
+                                    label = { Text("${sp}×", style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
                     }
                 }
+
+                // Shared Smooth Fade-In / Fade-Out for ALL Clip Types (Visual Opacity & Audio Volume)
+                Text(
+                    text = "Übergang: Fade-In ${String.format("%.1fs", fadeInMs / 1000.0)} · Fade-Out ${String.format("%.1fs", fadeOutMs / 1000.0)}",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = accent
+                )
+                Slider(
+                    value = fadeInMs.toFloat(),
+                    onValueChange = { fadeInMs = ((it / 100f).toInt() * 100L) },
+                    valueRange = 0f..2500f,
+                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                )
+                Slider(
+                    value = fadeOutMs.toFloat(),
+                    onValueChange = { fadeOutMs = ((it / 100f).toInt() * 100L) },
+                    valueRange = 0f..2500f,
+                    colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+                )
             }
         },
         confirmButton = {
@@ -615,7 +692,13 @@ fun StudioClipInspectorDialog(
                             textContent = textContent,
                             textSizeSp = textSizeSp,
                             textBgAlpha = textBgAlpha,
+                            textColorHex = textColorHex,
+                            textPositionY = textPositionY,
                             volume = volume,
+                            fadeInMs = fadeInMs,
+                            fadeOutMs = fadeOutMs,
+                            speed = speed,
+                            colorFilter = colorFilter,
                             name = if (clip.mediaType == MediaType.TEXT && textContent.isNotBlank()) {
                                 textContent.lines().first().take(22)
                             } else clip.name

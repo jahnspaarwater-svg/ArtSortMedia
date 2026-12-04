@@ -82,8 +82,13 @@ object WavSynthGenerator {
 
     /**
      * Slices a standard PCM WAV file cleanly between [startMs] and [endMs] into [dest],
-     * optionally applying smooth linear [fadeInMs], [fadeOutMs], and [gain] (0.2..2.0).
-     * Returns the trimmed duration in milliseconds.
+     * with real 16-bit PCM DSP:
+     * - Speed resampling ([speed] 0.5x..2.0x)
+     * - Reverse playback ([reverse])
+     * - 1-pole Bass Shelf EQ ([bassBoost] -1.0..+1.0)
+     * - Auto-Normalize to -0.5 dB peak ([normalize])
+     * - Smooth linear [fadeInMs] / [fadeOutMs] (0..3000ms) and [gain] (0.2..2.0)
+     * Returns the resulting duration in milliseconds.
      */
     fun trimWavFile(
         src: File,
@@ -92,7 +97,11 @@ object WavSynthGenerator {
         endMs: Long,
         fadeInMs: Long = 0L,
         fadeOutMs: Long = 0L,
-        gain: Float = 1.0f
+        gain: Float = 1.0f,
+        normalize: Boolean = false,
+        reverse: Boolean = false,
+        speed: Float = 1.0f,
+        bassBoost: Float = 0.0f
     ): Long {
         val bytes = src.readBytes()
         if (bytes.size <= 44 || String(bytes, 0, 4) != "RIFF") {
@@ -111,40 +120,120 @@ object WavSynthGenerator {
         val startByte = ((startMs * byteRate) / 1000L).toInt().let { it - (it % blockAlign) }.coerceIn(0, dataLen)
         val endByte = ((endMs * byteRate) / 1000L).toInt().let { it - (it % blockAlign) }.coerceIn(startByte, dataLen)
 
-        val slice = if (endByte > startByte) {
+        val rawSlice = if (endByte > startByte) {
             bytes.copyOfRange(dataOffset + startByte, dataOffset + endByte)
         } else {
             bytes.copyOfRange(dataOffset, bytes.size)
         }
 
-        // Apply 16-bit PCM Gain + Fade-In + Fade-Out when requested
-        if (bitsPerSample == 16 && (fadeInMs > 0L || fadeOutMs > 0L || kotlin.math.abs(gain - 1.0f) > 0.01f)) {
-            val totalFrames = slice.size / blockAlign
-            val fadeInFrames = ((fadeInMs * sampleRate) / 1000L).toInt().coerceIn(0, totalFrames / 2)
-            val fadeOutFrames = ((fadeOutMs * sampleRate) / 1000L).toInt().coerceIn(0, totalFrames / 2)
-            val bb = ByteBuffer.wrap(slice).order(ByteOrder.LITTLE_ENDIAN)
-            for (frame in 0 until totalFrames) {
-                var env = gain.coerceIn(0.1f, 2.0f)
-                if (fadeInFrames > 0 && frame < fadeInFrames) {
-                    env *= (frame.toFloat() / fadeInFrames.toFloat())
-                }
-                if (fadeOutFrames > 0 && frame >= totalFrames - fadeOutFrames) {
-                    val rem = (totalFrames - frame).coerceAtLeast(0)
-                    env *= (rem.toFloat() / fadeOutFrames.toFloat())
-                }
+        if (bitsPerSample != 16) {
+            writeWavFile(dest, rawSlice, sampleRate, channels, bitsPerSample)
+            return ((rawSlice.size.toLong() * 1000L) / byteRate.coerceAtLeast(1)).coerceAtLeast(250L)
+        }
+
+        val srcFrames = (rawSlice.size / blockAlign).coerceAtLeast(1)
+        val srcBb = ByteBuffer.wrap(rawSlice).order(ByteOrder.LITTLE_ENDIAN)
+        val srcFloats = FloatArray(srcFrames * channels)
+        for (f in 0 until srcFrames) {
+            for (ch in 0 until channels) {
+                val idx = f * blockAlign + ch * 2
+                srcFloats[f * channels + ch] = if (idx + 1 < rawSlice.size) {
+                    srcBb.getShort(idx).toFloat() / Short.MAX_VALUE.toFloat()
+                } else 0f
+            }
+        }
+
+        // 1. Reverse frame order if requested
+        if (reverse) {
+            var left = 0
+            var right = srcFrames - 1
+            while (left < right) {
                 for (ch in 0 until channels) {
-                    val byteIdx = frame * blockAlign + ch * 2
-                    if (byteIdx + 1 < slice.size) {
-                        val raw = bb.getShort(byteIdx).toInt()
-                        val scaled = (raw * env).toInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
-                        bb.putShort(byteIdx, scaled.toShort())
-                    }
+                    val a = left * channels + ch
+                    val b = right * channels + ch
+                    val tmp = srcFloats[a]
+                    srcFloats[a] = srcFloats[b]
+                    srcFloats[b] = tmp
+                }
+                left++
+                right--
+            }
+        }
+
+        // 2. Resample for playback speed (0.5x .. 2.0x)
+        val safeSpeed = speed.coerceIn(0.5f, 2.0f)
+        val outFrames: Int
+        val procFloats: FloatArray
+        if (kotlin.math.abs(safeSpeed - 1.0f) > 0.02f) {
+            outFrames = (srcFrames / safeSpeed).toInt().coerceAtLeast(16)
+            procFloats = FloatArray(outFrames * channels)
+            for (f in 0 until outFrames) {
+                val srcPos = f * safeSpeed
+                val i0 = srcPos.toInt().coerceIn(0, srcFrames - 1)
+                val i1 = (i0 + 1).coerceIn(0, srcFrames - 1)
+                val frac = srcPos - i0
+                for (ch in 0 until channels) {
+                    val v0 = srcFloats[i0 * channels + ch]
+                    val v1 = srcFloats[i1 * channels + ch]
+                    procFloats[f * channels + ch] = v0 + (v1 - v0) * frac
+                }
+            }
+        } else {
+            outFrames = srcFrames
+            procFloats = srcFloats
+        }
+
+        // 3. Optional 1-pole Bass Shelf EQ (-1.0..+1.0)
+        val safeBass = bassBoost.coerceIn(-1.0f, 1.0f)
+        if (kotlin.math.abs(safeBass) > 0.04f) {
+            val alpha = (2.0 * PI * 220.0 / (sampleRate.toDouble() + 2.0 * PI * 220.0)).toFloat()
+            val lp = FloatArray(channels)
+            val bassGain = safeBass * 0.85f
+            for (f in 0 until outFrames) {
+                for (ch in 0 until channels) {
+                    val idx = f * channels + ch
+                    val x = procFloats[idx]
+                    lp[ch] = lp[ch] + alpha * (x - lp[ch])
+                    procFloats[idx] = x + lp[ch] * bassGain
                 }
             }
         }
 
-        writeWavFile(dest, slice, sampleRate, channels, bitsPerSample)
-        return ((slice.size.toLong() * 1000L) / byteRate.coerceAtLeast(1)).coerceAtLeast(250L)
+        // 4. Auto-Normalize peak to 0.95f if requested
+        var autoScale = 1.0f
+        if (normalize) {
+            var peak = 0.001f
+            for (v in procFloats) {
+                val av = kotlin.math.abs(v)
+                if (av > peak) peak = av
+            }
+            autoScale = (0.95f / peak).coerceIn(0.2f, 4.0f)
+        }
+
+        // 5. Apply Gain + Smooth Fade-In + Fade-Out and encode back to 16-bit PCM
+        val fadeInFrames = ((fadeInMs * sampleRate) / 1000L).toInt().coerceIn(0, outFrames / 2)
+        val fadeOutFrames = ((fadeOutMs * sampleRate) / 1000L).toInt().coerceIn(0, outFrames / 2)
+        val outBytes = ByteArray(outFrames * blockAlign)
+        val outBb = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val baseGain = gain.coerceIn(0.1f, 2.0f) * autoScale
+
+        for (frame in 0 until outFrames) {
+            var env = baseGain
+            if (fadeInFrames > 0 && frame < fadeInFrames) {
+                env *= (frame.toFloat() / fadeInFrames.toFloat())
+            }
+            if (fadeOutFrames > 0 && frame >= outFrames - fadeOutFrames) {
+                val rem = (outFrames - frame).coerceAtLeast(0)
+                env *= (rem.toFloat() / fadeOutFrames.toFloat())
+            }
+            for (ch in 0 until channels) {
+                val v = (procFloats[frame * channels + ch] * env).coerceIn(-1f, 1f)
+                outBb.putShort((v * Short.MAX_VALUE).toInt().toShort())
+            }
+        }
+
+        writeWavFile(dest, outBytes, sampleRate, channels, 16)
+        return ((outFrames.toLong() * 1000L) / sampleRate.coerceAtLeast(1)).coerceAtLeast(250L)
     }
 
     /**
@@ -185,12 +274,15 @@ object WavSynthGenerator {
         val timelineStartMs: Long,
         val sourceOffsetMs: Long,
         val durationMs: Long,
-        val gain: Float
+        val gain: Float,
+        val fadeInMs: Long = 0L,
+        val fadeOutMs: Long = 0L,
+        val speed: Float = 1.0f
     )
 
     /**
      * Mixes multiple PCM WAV clips at their exact timeline positions, source offsets,
-     * and volume gains into a single playable 16-bit PCM WAV file (22050 Hz mono).
+     * speed factors, smooth fades, and volume gains into a single playable 16-bit PCM WAV file (22050 Hz mono).
      */
     fun mixWavTracks(
         segments: List<WavMixSegment>,
@@ -220,8 +312,10 @@ object WavSynthGenerator {
             val destStartIdx = ((seg.timelineStartMs * outSampleRate) / 1000L).toInt().coerceAtLeast(0)
             val segOutSamples = ((seg.durationMs * outSampleRate) / 1000L).toInt().coerceAtLeast(0)
             val srcStartFrame = ((seg.sourceOffsetMs * srcRate) / 1000L).toInt().coerceIn(0, srcTotalFrames - 1)
-            val rateRatio = srcRate.toDouble() / outSampleRate.toDouble()
+            val rateRatio = (srcRate.toDouble() / outSampleRate.toDouble()) * seg.speed.coerceIn(0.5f, 2.0f)
             val gain = seg.gain.coerceIn(0f, 1.8f)
+            val fadeInSamples = ((seg.fadeInMs * outSampleRate) / 1000L).toInt().coerceIn(0, segOutSamples / 2)
+            val fadeOutSamples = ((seg.fadeOutMs * outSampleRate) / 1000L).toInt().coerceIn(0, segOutSamples / 2)
 
             for (i in 0 until segOutSamples) {
                 val outIdx = destStartIdx + i
@@ -233,7 +327,14 @@ object WavSynthGenerator {
                     sampleSum += srcBb.getShort(srcFrame * blockAlign + ch * 2).toFloat() / Short.MAX_VALUE.toFloat()
                 }
                 val mono = sampleSum / channels.toFloat()
-                mixBuf[outIdx] += mono * gain
+                var env = gain
+                if (fadeInSamples > 0 && i < fadeInSamples) {
+                    env *= (i.toFloat() / fadeInSamples.toFloat())
+                }
+                if (fadeOutSamples > 0 && i >= segOutSamples - fadeOutSamples) {
+                    env *= ((segOutSamples - i).coerceAtLeast(0).toFloat() / fadeOutSamples.toFloat())
+                }
+                mixBuf[outIdx] += mono * env
             }
         }
 

@@ -14,7 +14,7 @@ import androidx.room.TypeConverters
         SwipeHistoryEntity::class,
         SwipeBindingEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 @TypeConverters(SwipeDeckConverters::class)

@@ -70,6 +70,9 @@ data class MediaFileEntity(
     val isSorted: Boolean = false,
     val isArchived: Boolean = false,
     val isStarred: Boolean = false,
+    val tagsCsv: String = "",
+    val metadataNote: String = "",
+    val metadataRating: Int = 0,
     val lastModified: Long = System.currentTimeMillis(),
     val addedAt: Long = System.currentTimeMillis()
 )

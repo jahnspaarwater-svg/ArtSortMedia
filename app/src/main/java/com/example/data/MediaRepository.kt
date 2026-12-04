@@ -383,9 +383,76 @@ class MediaRepository(
         }
     }
 
-    suspend fun renameFile(fileId: Long, newName: String) = withContext(Dispatchers.IO) {
-        if (newName.isNotBlank()) {
-            dao.renameFile(fileId, newName.trim())
+    suspend fun renameFile(fileId: Long, newName: String): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanName = newName.trim().replace(Regex("[\\\\/:*?\"<>|]"), "_")
+            require(cleanName.isNotEmpty()) { "Dateiname darf nicht leer sein" }
+            val existing = dao.getFileById(fileId) ?: error("Datei nicht gefunden")
+            val uri = Uri.parse(existing.uriString)
+            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                val srcFile = File(uri.path!!)
+                if (srcFile.exists() && srcFile.isFile) {
+                    val parent = srcFile.parentFile ?: FileOperations.workspaceRoot(context)
+                    var target = File(parent, cleanName)
+                    if (target.absolutePath != srcFile.absolutePath && target.exists()) {
+                        val base = cleanName.substringBeforeLast('.')
+                        val ext = if (cleanName.contains('.')) "." + cleanName.substringAfterLast('.') else ""
+                        target = nextNumberedFile(parent, base, "_", ext)
+                    }
+                    if (target.absolutePath != srcFile.absolutePath) {
+                        val renamed = srcFile.renameTo(target)
+                        if (renamed) {
+                            FileMetadataEngine.renameSidecarKey(srcFile, target)
+                            val updated = existing.copy(
+                                name = target.name,
+                                uriString = Uri.fromFile(target).toString(),
+                                folderPath = target.parentFile?.absolutePath ?: existing.folderPath,
+                                lastModified = target.lastModified()
+                            )
+                            dao.updateFile(updated)
+                            return@runCatching updated
+                        }
+                    }
+                }
+            }
+            dao.renameFile(fileId, cleanName)
+            existing.copy(name = cleanName)
+        }
+    }
+
+    suspend fun duplicateMediaFile(source: MediaFileEntity): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(source.uriString)
+            val base = source.name.substringBeforeLast('.')
+            val ext = if (source.name.contains('.')) "." + source.name.substringAfterLast('.') else ""
+            val destDir = File(source.folderPath).takeIf { it.exists() && it.isDirectory }
+                ?: File(FileOperations.workspaceRoot(context), when (source.mediaType) {
+                    MediaType.IMAGE -> "Bilder"
+                    MediaType.VIDEO -> "Videos"
+                    MediaType.AUDIO -> "Audio"
+                    MediaType.TEXT -> "Texte"
+                }).apply { mkdirs() }
+            val targetFile = nextNumberedFile(destDir, base, "_kopie", ext)
+            if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                val srcFile = File(uri.path!!)
+                require(srcFile.exists()) { "Quelldatei nicht gefunden" }
+                srcFile.copyTo(targetFile, overwrite = true)
+            } else {
+                context.contentResolver.openInputStream(uri)?.use { inp ->
+                    targetFile.outputStream().use { out -> inp.copyTo(out) }
+                } ?: error("Quelldatei konnte nicht gelesen werden")
+            }
+            val copyEntity = source.copy(
+                id = 0L,
+                uriString = Uri.fromFile(targetFile).toString(),
+                name = targetFile.name,
+                sizeBytes = targetFile.length(),
+                folderPath = destDir.absolutePath,
+                lastModified = targetFile.lastModified(),
+                addedAt = System.currentTimeMillis()
+            )
+            val newId = dao.insertFile(copyEntity)
+            copyEntity.copy(id = newId)
         }
     }
 
@@ -425,6 +492,7 @@ class MediaRepository(
             val textBody = if (type == MediaType.TEXT) {
                 runCatching { f.readText().take(8000) }.getOrDefault("")
             } else ""
+            val diskMeta = FileMetadataEngine.readMetadataFromDisk(f)
             val entity = MediaFileEntity(
                 uriString = uriStr,
                 name = f.name,
@@ -434,6 +502,9 @@ class MediaRepository(
                 durationMs = duration,
                 folderPath = dir.absolutePath,
                 textPreview = textBody,
+                tagsCsv = diskMeta?.let { FileMetadataEngine.formatTagsCsv(it.tags) } ?: "",
+                metadataNote = diskMeta?.note.orEmpty(),
+                metadataRating = diskMeta?.rating ?: 0,
                 lastModified = f.lastModified(),
                 addedAt = System.currentTimeMillis()
             )
@@ -446,14 +517,100 @@ class MediaRepository(
     }
 
     /**
-     * Non-destructive Image Editor export: applies rotation, filter, and brightness
-     * to a real Bitmap and saves `<name>_editN.jpg` next to the original.
+     * Saves hashtags, custom notes & ratings to one or multiple files simultaneously:
+     * updates Room DB (if registered) AND embeds into EXIF (JPEG) + folder `.swipedeck_meta.json`.
+     */
+    suspend fun applyMetadataToFiles(
+        files: List<MediaFileEntity>,
+        inputTags: List<String>,
+        tagMode: BatchTagMode,
+        inputNote: String,
+        noteMode: BatchNoteMode,
+        ratingOverride: Int?, // null = keep existing per file, 0..5 = set
+        writeIntoDiskFiles: Boolean
+    ): Pair<Int, Int> = withContext(Dispatchers.IO) {
+        val normalizedInputTags = inputTags
+            .map { FileMetadataEngine.normalizeTag(it) }
+            .filter { it.isNotEmpty() }
+            .distinctBy { it.lowercase() }
+        val removeLower = normalizedInputTags.map { it.lowercase() }.toSet()
+        val now = System.currentTimeMillis()
+        var updatedCount = 0
+        var diskWrittenCount = 0
+
+        for (file in files) {
+            val fresh = if (file.id > 0L) dao.getFileById(file.id) ?: file else file
+            val diskFile = FileMetadataEngine.resolveDiskFile(fresh.uriString)
+            val diskExisting = if (fresh.id <= 0L && diskFile != null) {
+                FileMetadataEngine.readMetadataFromDisk(diskFile)
+            } else null
+
+            val existingTags = if (fresh.id > 0L) {
+                FileMetadataEngine.parseTagsCsv(fresh.tagsCsv)
+            } else {
+                diskExisting?.tags.orEmpty()
+            }
+            val existingNote = if (fresh.id > 0L) fresh.metadataNote else diskExisting?.note.orEmpty()
+            val existingRating = if (fresh.id > 0L) fresh.metadataRating else (diskExisting?.rating ?: 0)
+
+            val nextTags = when (tagMode) {
+                BatchTagMode.ADD -> (existingTags + normalizedInputTags).distinctBy { it.lowercase() }
+                BatchTagMode.REMOVE -> existingTags.filterNot { it.lowercase() in removeLower }
+                BatchTagMode.REPLACE -> normalizedInputTags
+            }
+
+            val nextNote = when (noteMode) {
+                BatchNoteMode.KEEP -> existingNote
+                BatchNoteMode.OVERWRITE -> inputNote.trim()
+                BatchNoteMode.APPEND -> {
+                    val trimmed = inputNote.trim()
+                    when {
+                        trimmed.isEmpty() -> existingNote
+                        existingNote.isBlank() -> trimmed
+                        else -> "$existingNote\n$trimmed"
+                    }
+                }
+            }
+
+            val nextRating = (ratingOverride ?: existingRating).coerceIn(0, 5)
+            val nextCsv = FileMetadataEngine.formatTagsCsv(nextTags)
+
+            if (fresh.id > 0L) {
+                dao.updateFileMetadata(
+                    fileId = fresh.id,
+                    tagsCsv = nextCsv,
+                    note = nextNote,
+                    rating = nextRating,
+                    modified = now
+                )
+            }
+
+            if (writeIntoDiskFiles && diskFile != null) {
+                val ok = FileMetadataEngine.writeMetadataToDisk(
+                    file = diskFile,
+                    payload = FileMetadataPayload(
+                        tags = nextTags,
+                        note = nextNote,
+                        rating = nextRating,
+                        updatedAt = now
+                    ),
+                    writeExifForJpeg = true
+                )
+                if (ok) diskWrittenCount++
+            }
+            updatedCount++
+        }
+        updatedCount to diskWrittenCount
+    }
+
+    /**
+     * Non-destructive Image Editor Pro export: applies rotation, horizontal/vertical flip,
+     * aspect-ratio crop, 9 studio filters + brightness/contrast/saturation/warmth, radial vignette,
+     * watermark/caption text, and JPG/PNG compression without touching the original.
      */
     suspend fun saveEditedImageCopy(
         source: MediaFileEntity,
-        rotationDegrees: Float,
-        filter: EditFilter,
-        brightness: Float
+        options: ImageEditOptions
     ): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val uri = Uri.parse(source.uriString)
@@ -463,38 +620,144 @@ class MediaRepository(
                 context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
             } ?: error("Bild konnte nicht dekodiert werden")
 
-            val rotated = if (rotationDegrees % 360f != 0f) {
-                val matrix = Matrix().apply { postRotate(rotationDegrees) }
+            // 1. Rotate & Flip H/V
+            val transformed = if (options.rotation % 360f != 0f || options.flipH || options.flipV) {
+                val matrix = Matrix().apply {
+                    if (options.flipH || options.flipV) {
+                        postScale(
+                            if (options.flipH) -1f else 1f,
+                            if (options.flipV) -1f else 1f
+                        )
+                    }
+                    if (options.rotation % 360f != 0f) {
+                        postRotate(options.rotation)
+                    }
+                }
                 Bitmap.createBitmap(originalBitmap, 0, 0, originalBitmap.width, originalBitmap.height, matrix, true)
             } else {
                 originalBitmap
             }
 
-            val output = Bitmap.createBitmap(rotated.width, rotated.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(output)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-            val cm = buildEditColorMatrix(filter, brightness)
-            paint.colorFilter = ColorMatrixColorFilter(cm)
-            canvas.drawBitmap(rotated, 0f, 0f, paint)
+            // 2. Center Aspect Crop if selected
+            val cropped = if (options.cropAspect.ratio != null) {
+                val targetRatio = options.cropAspect.ratio
+                val curW = transformed.width
+                val curH = transformed.height
+                val curRatio = curW.toFloat() / curH.toFloat().coerceAtLeast(1f)
+                val (cropW, cropH) = if (curRatio > targetRatio) {
+                    (curH * targetRatio).toInt().coerceIn(1, curW) to curH
+                } else {
+                    curW to (curW / targetRatio).toInt().coerceIn(1, curH)
+                }
+                val x0 = ((curW - cropW) / 2).coerceAtLeast(0)
+                val y0 = ((curH - cropH) / 2).coerceAtLeast(0)
+                Bitmap.createBitmap(transformed, x0, y0, cropW, cropH)
+            } else {
+                transformed
+            }
 
+            // 3. Apply ColorMatrix (9 filters + brightness/contrast/saturation/warmth)
+            val output = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(output)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            val cm = ColorMatrix(
+                ImageColorMath.buildColorMatrixArray(
+                    filter = options.filter,
+                    brightness = options.brightness,
+                    contrast = options.contrast,
+                    saturation = options.saturation,
+                    warmth = options.warmth
+                )
+            )
+            paint.colorFilter = ColorMatrixColorFilter(cm)
+            canvas.drawBitmap(cropped, 0f, 0f, paint)
+
+            // 4. Radial Vignette
+            if (options.vignette > 0.01f) {
+                val cx = output.width / 2f
+                val cy = output.height / 2f
+                val radius = maxOf(output.width, output.height) * 0.72f
+                val edgeAlpha = (options.vignette.coerceIn(0f, 1f) * 220f).toInt()
+                val vigPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = android.graphics.RadialGradient(
+                        cx,
+                        cy,
+                        radius.coerceAtLeast(1f),
+                        intArrayOf(
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.argb(edgeAlpha / 2, 0, 0, 0),
+                            android.graphics.Color.argb(edgeAlpha, 0, 0, 0)
+                        ),
+                        floatArrayOf(0.45f, 0.78f, 1.0f),
+                        android.graphics.Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, output.width.toFloat(), output.height.toFloat(), vigPaint)
+            }
+
+            // 5. Optional Watermark / Caption Overlay
+            val caption = options.overlayText.trim()
+            if (caption.isNotEmpty()) {
+                val txtSize = (minOf(output.width, output.height) * 0.055f).coerceIn(22f, 96f)
+                val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = options.overlayTextColorHex.toInt()
+                    textSize = txtSize
+                    textAlign = Paint.Align.CENTER
+                    typeface = android.graphics.Typeface.DEFAULT_BOLD
+                }
+                val textW = txtPaint.measureText(caption)
+                val padX = txtSize * 0.75f
+                val padY = txtSize * 0.4f
+                val bottomY = output.height - txtSize * 0.85f
+                val boxTop = bottomY - txtSize - padY * 1.4f
+                val bgRect = android.graphics.RectF(
+                    (output.width / 2f - textW / 2f - padX).coerceAtLeast(16f),
+                    boxTop.coerceAtLeast(16f),
+                    (output.width / 2f + textW / 2f + padX).coerceAtMost(output.width - 16f),
+                    bottomY
+                )
+                val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    color = android.graphics.Color.argb(150, 0, 0, 0)
+                }
+                canvas.drawRoundRect(bgRect, 18f, 18f, bgPaint)
+                val baseline = bgRect.centerY() - (txtPaint.descent() + txtPaint.ascent()) / 2f
+                canvas.drawText(caption, output.width / 2f, baseline, txtPaint)
+            }
+
+            // 6. Export in chosen format (JPG or PNG)
             val destDir = File(FileOperations.workspaceRoot(context), "Bilder").apply { mkdirs() }
             val baseName = source.name.substringBeforeLast('.')
-            val targetFile = nextNumberedFile(destDir, baseName, "_edit", ".jpg")
+            val isPng = options.exportFormat == ImageExportFormat.PNG
+            val targetFile = nextNumberedFile(destDir, baseName, "_edit", if (isPng) ".png" else ".jpg")
             FileOutputStream(targetFile).use { out ->
-                output.compress(Bitmap.CompressFormat.JPEG, 92, out)
+                output.compress(
+                    if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG,
+                    if (isPng) 100 else 93,
+                    out
+                )
             }
-            if (rotated !== originalBitmap) rotated.recycle()
+            if (cropped !== transformed) cropped.recycle()
+            if (transformed !== originalBitmap) transformed.recycle()
             originalBitmap.recycle()
             output.recycle()
+
+            val summaryParts = buildList {
+                if (options.filter != EditFilter.NONE) add(options.filter.label)
+                if (options.cropAspect != CropAspect.FREE) add(options.cropAspect.label)
+                if (options.rotation.toInt() != 0) add("${options.rotation.toInt()}°")
+                if (options.vignette > 0.05f) add("Vignette")
+                if (caption.isNotEmpty()) add("Text")
+                add(options.exportFormat.label)
+            }.joinToString(" · ")
 
             val newEntity = MediaFileEntity(
                 uriString = Uri.fromFile(targetFile).toString(),
                 name = targetFile.name,
                 mediaType = MediaType.IMAGE,
-                mimeType = "image/jpeg",
+                mimeType = if (isPng) "image/png" else "image/jpeg",
                 sizeBytes = targetFile.length(),
                 folderPath = destDir.absolutePath,
-                textPreview = "Bearbeitete Kopie (${filter.label}, ${rotationDegrees.toInt()}°)",
+                textPreview = "Bearbeitete Kopie ($summaryParts)",
                 lastModified = targetFile.lastModified(),
                 addedAt = System.currentTimeMillis()
             )
@@ -504,8 +767,8 @@ class MediaRepository(
     }
 
     /**
-     * Non-destructive Audio Trim export: creates a real trimmed `<name>_trimN.wav` (with optional
-     * fade-in/out & gain) or muxed `.m4a` copy without touching the original.
+     * Non-destructive Audio Trim Pro export: creates a real trimmed `<name>_trimN.wav` (with
+     * fade-in/out, gain, peak normalize, reverse, speed resampling, and bass-boost EQ) or muxed `.m4a`.
      */
     suspend fun saveTrimmedAudioCopy(
         source: MediaFileEntity,
@@ -513,7 +776,11 @@ class MediaRepository(
         endMs: Long,
         fadeInMs: Long = 0L,
         fadeOutMs: Long = 0L,
-        gain: Float = 1.0f
+        gain: Float = 1.0f,
+        normalize: Boolean = false,
+        reverse: Boolean = false,
+        speed: Float = 1.0f,
+        bassBoost: Float = 0.0f
     ): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val destDir = File(FileOperations.workspaceRoot(context), "Audio").apply { mkdirs() }
@@ -530,7 +797,11 @@ class MediaRepository(
                     endMs = endMs,
                     fadeInMs = fadeInMs,
                     fadeOutMs = fadeOutMs,
-                    gain = gain
+                    gain = gain,
+                    normalize = normalize,
+                    reverse = reverse,
+                    speed = speed,
+                    bassBoost = bassBoost
                 )
             } else {
                 val muxOk = if (ext.equals(".m4a", true) || ext.equals(".mp4", true) || ext.equals(".aac", true)) {
@@ -551,6 +822,10 @@ class MediaRepository(
             val fxSummary = buildList {
                 if (fadeInMs > 0L) add("Fade-In")
                 if (fadeOutMs > 0L) add("Fade-Out")
+                if (normalize) add("Norm")
+                if (reverse) add("Rückwärts")
+                if (kotlin.math.abs(speed - 1.0f) > 0.04f) add("${speed}×")
+                if (bassBoost > 0.05f) add("Bass +${(bassBoost * 100).toInt()}%")
                 if (kotlin.math.abs(gain - 1.0f) > 0.04f) add("${(gain * 100).toInt()}%")
             }.joinToString(", ")
 
@@ -569,6 +844,135 @@ class MediaRepository(
             )
             val newId = dao.insertFile(newEntity)
             newEntity.copy(id = newId)
+        }
+    }
+
+    /**
+     * Splits an Audio or Video file at [splitMs] into 2 independent non-destructive copies
+     * (`_teil1` and `_teil2`) and registers both in Room.
+     */
+    suspend fun splitMediaAtPlayhead(
+        source: MediaFileEntity,
+        splitMs: Long,
+        muteVideoOutput: Boolean = false
+    ): Result<Pair<MediaFileEntity, MediaFileEntity>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val total = source.durationMs.coerceAtLeast(1000L)
+            val cut = splitMs.coerceIn(300L, total - 300L)
+            if (source.mediaType == MediaType.AUDIO) {
+                val p1 = saveTrimmedAudioCopy(source, 0L, cut).getOrThrow()
+                val p2 = saveTrimmedAudioCopy(source, cut, total).getOrThrow()
+                p1 to p2
+            } else {
+                val p1 = saveTrimmedVideoCopy(source, 0L, cut, muteVideoOutput).getOrThrow()
+                val p2 = saveTrimmedVideoCopy(source, cut, total, muteVideoOutput).getOrThrow()
+                p1 to p2
+            }
+        }
+    }
+
+    /**
+     * Extracts a crisp JPG still frame from a video at [timeMs] via MediaMetadataRetriever
+     * and saves `<name>_frameN.jpg` into `Bilder/`.
+     */
+    suspend fun saveVideoFrameSnapshot(
+        source: MediaFileEntity,
+        timeMs: Long
+    ): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val uri = Uri.parse(source.uriString)
+            var frameBitmap: Bitmap? = null
+            if (uri.path?.endsWith(".clip") != true) {
+                val retriever = MediaMetadataRetriever()
+                frameBitmap = runCatching {
+                    retriever.setDataSource(context, uri)
+                    retriever.getFrameAtTime(timeMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST)
+                        ?: retriever.getFrameAtTime(timeMs.coerceAtLeast(0L) * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                }.getOrNull()
+                runCatching { retriever.release() }
+            }
+            if (frameBitmap == null && !source.previewUriString.isNullOrBlank()) {
+                val pUri = Uri.parse(source.previewUriString)
+                frameBitmap = runCatching {
+                    if (pUri.scheme == "file" && pUri.path != null) BitmapFactory.decodeFile(pUri.path)
+                    else context.contentResolver.openInputStream(pUri)?.use { BitmapFactory.decodeStream(it) }
+                }.getOrNull()
+            }
+            val bmp = frameBitmap ?: error("Kein Videobild zum Extrahieren verfügbar")
+
+            val destDir = File(FileOperations.workspaceRoot(context), "Bilder").apply { mkdirs() }
+            val baseName = source.name.substringBeforeLast('.')
+            val targetFile = nextNumberedFile(destDir, baseName, "_frame", ".jpg")
+            FileOutputStream(targetFile).use { out ->
+                bmp.compress(Bitmap.CompressFormat.JPEG, 93, out)
+            }
+            bmp.recycle()
+
+            val entity = MediaFileEntity(
+                uriString = Uri.fromFile(targetFile).toString(),
+                name = targetFile.name,
+                mediaType = MediaType.IMAGE,
+                mimeType = "image/jpeg",
+                sizeBytes = targetFile.length(),
+                folderPath = destDir.absolutePath,
+                textPreview = "Video-Standbild bei ${formatSecShort(timeMs)}",
+                lastModified = targetFile.lastModified(),
+                addedAt = System.currentTimeMillis()
+            )
+            val id = dao.insertFile(entity)
+            entity.copy(id = id)
+        }
+    }
+
+    /**
+     * Extracts the audio track from a Video between [startMs] and [endMs] as a lossless `.m4a`
+     * (or trims companion WAV audio for storyboard clips) and registers it in `Audio/`.
+     */
+    suspend fun extractAudioFromVideo(
+        source: MediaFileEntity,
+        startMs: Long,
+        endMs: Long
+    ): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
+        runCatching {
+            val destDir = File(FileOperations.workspaceRoot(context), "Audio").apply { mkdirs() }
+            val baseName = source.name.substringBeforeLast('.')
+            val uri = Uri.parse(source.uriString)
+            val isStoryboard = uri.path?.endsWith(".clip") == true
+
+            val targetFile: File
+            val mimeType: String
+            val durationMs: Long
+
+            if (isStoryboard && !source.companionAudioUri.isNullOrBlank()) {
+                val compUri = Uri.parse(source.companionAudioUri)
+                val srcWav = if (compUri.scheme == "file" && compUri.path != null) File(compUri.path!!) else null
+                require(srcWav != null && srcWav.exists()) { "Keine Tonspur im Video gefunden" }
+                targetFile = nextNumberedFile(destDir, baseName, "_audio", ".wav")
+                durationMs = WavSynthGenerator.trimWavFile(srcWav, targetFile, startMs, endMs)
+                mimeType = "audio/wav"
+            } else {
+                targetFile = nextNumberedFile(destDir, baseName, "_audio", ".m4a")
+                val ok = trimContainerWithMuxer(uri, targetFile, startMs, endMs, dropAudio = false, dropVideo = true)
+                require(ok) { "Dieses Video enthält keine extrahierbare Audiospur" }
+                durationMs = extractDurationMs(Uri.fromFile(targetFile)).takeIf { it > 0L } ?: (endMs - startMs).coerceAtLeast(300L)
+                mimeType = "audio/mp4"
+            }
+
+            val entity = MediaFileEntity(
+                uriString = Uri.fromFile(targetFile).toString(),
+                name = targetFile.name,
+                mediaType = MediaType.AUDIO,
+                mimeType = mimeType,
+                sizeBytes = targetFile.length(),
+                durationMs = durationMs,
+                folderPath = destDir.absolutePath,
+                textPreview = "Extrahierter Ton aus ${source.name} (${formatSecShort(startMs)} – ${formatSecShort(endMs)})",
+                previewUriString = source.previewUriString,
+                lastModified = targetFile.lastModified(),
+                addedAt = System.currentTimeMillis()
+            )
+            val id = dao.insertFile(entity)
+            entity.copy(id = id)
         }
     }
 
@@ -638,7 +1042,8 @@ class MediaRepository(
         destFile: File,
         startMs: Long,
         endMs: Long,
-        dropAudio: Boolean
+        dropAudio: Boolean,
+        dropVideo: Boolean = false
     ): Boolean {
         val extractor = MediaExtractor()
         var muxer: MediaMuxer? = null
@@ -653,6 +1058,7 @@ class MediaRepository(
                 val fmt = extractor.getTrackFormat(i)
                 val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
                 if (dropAudio && mime.startsWith("audio/")) continue
+                if (dropVideo && mime.startsWith("video/")) continue
                 if (!mime.startsWith("video/") && !mime.startsWith("audio/")) continue
                 extractor.selectTrack(i)
                 val dstTrack = muxer.addTrack(fmt)
@@ -719,7 +1125,7 @@ class MediaRepository(
     suspend fun exportStudioAudioMix(project: StudioProject): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
         runCatching {
             val activeAudioTracks = project.tracks
-                .filter { it.type == TrackType.AUDIO && !it.isMuted }
+                .filter { it.type == TrackType.AUDIO && MultiTrackEngine.isAudioTrackAudible(project, it) }
                 .associateBy { it.id }
 
             val segments = project.clips.mapNotNull { clip ->
@@ -733,7 +1139,10 @@ class MediaRepository(
                     timelineStartMs = clip.startMs,
                     sourceOffsetMs = clip.sourceOffsetMs,
                     durationMs = clip.durationMs,
-                    gain = (clip.volume * track.volume).coerceIn(0f, 1.8f)
+                    gain = (clip.volume * track.volume).coerceIn(0f, 1.8f),
+                    fadeInMs = clip.fadeInMs,
+                    fadeOutMs = clip.fadeOutMs,
+                    speed = clip.speed
                 )
             }
             require(segments.isNotEmpty()) { "Keine aktiven WAV-Audiospuren zum Mischen vorhanden" }
@@ -809,12 +1218,24 @@ class MediaRepository(
                     android.graphics.Rect(0, y0, layerBmp.width, y0 + cropH)
                 }
 
-                bitmapPaint.alpha = (clip.opacity.coerceIn(0.1f, 1f) * 255f).toInt()
+                val elapsed = (playheadMs - clip.startMs).coerceAtLeast(0L)
+                val remaining = (clip.endMs - playheadMs).coerceAtLeast(0L)
+                var fadeEnv = 1f
+                if (clip.fadeInMs > 0L && elapsed < clip.fadeInMs) {
+                    fadeEnv = minOf(fadeEnv, (elapsed.toFloat() / clip.fadeInMs.toFloat()).coerceIn(0f, 1f))
+                }
+                if (clip.fadeOutMs > 0L && remaining < clip.fadeOutMs) {
+                    fadeEnv = minOf(fadeEnv, (remaining.toFloat() / clip.fadeOutMs.toFloat()).coerceIn(0f, 1f))
+                }
+                bitmapPaint.alpha = (clip.opacity.coerceIn(0.1f, 1f) * fadeEnv * 255f).toInt().coerceIn(0, 255)
+                bitmapPaint.colorFilter = if (clip.colorFilter != EditFilter.NONE) {
+                    ColorMatrixColorFilter(ColorMatrix(ImageColorMath.buildColorMatrixArray(filter = clip.colorFilter)))
+                } else null
                 canvas.drawBitmap(layerBmp, srcRect, dstRect, bitmapPaint)
                 layerBmp.recycle()
             }
 
-            // Draw visible TEXT overlays near the bottom center
+            // Draw visible TEXT overlays positioned in TOP / CENTER / BOTTOM with custom color & fade
             val visibleTextTrackIds = project.tracks
                 .filter { it.type == TrackType.TEXT && !it.isHidden }
                 .map { it.id }
@@ -823,39 +1244,62 @@ class MediaRepository(
                 it.trackId in visibleTextTrackIds && playheadMs in it.startMs until it.endMs
             }
 
-            var textBottomY = outH - 46f
             val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG)
             val txtPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-                color = android.graphics.Color.WHITE
                 textAlign = Paint.Align.CENTER
                 typeface = android.graphics.Typeface.DEFAULT_BOLD
             }
 
-            activeTexts.reversed().forEach { txtClip ->
+            var topCursorY = 46f
+            var centerCursorY = outH / 2f - 40f
+            var bottomCursorY = outH - 46f
+
+            activeTexts.forEach { txtClip ->
                 val text = txtClip.textContent.ifBlank { txtClip.name }
+                val elapsed = (playheadMs - txtClip.startMs).coerceAtLeast(0L)
+                val remaining = (txtClip.endMs - playheadMs).coerceAtLeast(0L)
+                var fadeEnv = 1f
+                if (txtClip.fadeInMs > 0L && elapsed < txtClip.fadeInMs) {
+                    fadeEnv = minOf(fadeEnv, (elapsed.toFloat() / txtClip.fadeInMs.toFloat()).coerceIn(0f, 1f))
+                }
+                if (txtClip.fadeOutMs > 0L && remaining < txtClip.fadeOutMs) {
+                    fadeEnv = minOf(fadeEnv, (remaining.toFloat() / txtClip.fadeOutMs.toFloat()).coerceIn(0f, 1f))
+                }
+
                 txtPaint.textSize = (txtClip.textSizeSp * 2.1f).coerceIn(28f, 84f)
+                txtPaint.color = txtClip.textColorHex.toInt()
+                txtPaint.alpha = (fadeEnv * 255f).toInt().coerceIn(0, 255)
+
                 val lines = text.lines().take(3)
                 val lineHeight = txtPaint.fontSpacing
                 val maxWidth = lines.maxOfOrNull { txtPaint.measureText(it) } ?: 100f
                 val padX = 28f
                 val padY = 16f
                 val boxH = lines.size * lineHeight + padY * 2f
-                val boxTop = textBottomY - boxH
+
+                val pos = txtClip.textPositionY.uppercase()
+                val boxTop = when (pos) {
+                    "TOP" -> topCursorY.also { topCursorY += boxH + 14f }
+                    "CENTER" -> centerCursorY.also { centerCursorY += boxH + 14f }
+                    else -> (bottomCursorY - boxH).also { bottomCursorY -= (boxH + 14f) }
+                }
                 val boxRect = android.graphics.RectF(
                     (outW / 2f - maxWidth / 2f - padX).coerceAtLeast(32f),
-                    boxTop,
+                    boxTop.coerceIn(16f, outH - boxH - 16f),
                     (outW / 2f + maxWidth / 2f + padX).coerceAtMost(outW - 32f),
-                    textBottomY
+                    (boxTop + boxH).coerceIn(boxH + 16f, outH - 16f)
                 )
-                bgPaint.color = android.graphics.Color.argb((txtClip.textBgAlpha.coerceIn(0f, 0.95f) * 255).toInt(), 0, 0, 0)
+                bgPaint.color = android.graphics.Color.argb(
+                    (txtClip.textBgAlpha.coerceIn(0f, 0.95f) * fadeEnv * 255f).toInt().coerceIn(0, 255),
+                    0, 0, 0
+                )
                 canvas.drawRoundRect(boxRect, 18f, 18f, bgPaint)
 
-                var baseline = boxTop + padY - txtPaint.ascent()
+                var baseline = boxRect.top + padY - txtPaint.ascent()
                 lines.forEach { line ->
                     canvas.drawText(line, outW / 2f, baseline, txtPaint)
                     baseline += lineHeight
                 }
-                textBottomY = boxTop - 16f
             }
 
             val destDir = File(FileOperations.workspaceRoot(context), "Bilder").apply { mkdirs() }
@@ -919,44 +1363,8 @@ class MediaRepository(
         return candidate
     }
 
-    private fun buildEditColorMatrix(filter: EditFilter, brightness: Float): ColorMatrix {
-        val result = ColorMatrix()
-        when (filter) {
-            EditFilter.NONE -> Unit
-            EditFilter.GRAYSCALE -> result.setSaturation(0f)
-            EditFilter.SEPIA -> {
-                result.set(
-                    floatArrayOf(
-                        0.393f, 0.769f, 0.189f, 0f, 0f,
-                        0.349f, 0.686f, 0.168f, 0f, 0f,
-                        0.272f, 0.534f, 0.131f, 0f, 0f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            }
-            EditFilter.INVERT -> {
-                result.set(
-                    floatArrayOf(
-                        -1f, 0f, 0f, 0f, 255f,
-                        0f, -1f, 0f, 0f, 255f,
-                        0f, 0f, -1f, 0f, 255f,
-                        0f, 0f, 0f, 1f, 0f
-                    )
-                )
-            }
-        }
-        val b = brightness.coerceIn(0.4f, 1.6f)
-        val brightMatrix = ColorMatrix(
-            floatArrayOf(
-                b, 0f, 0f, 0f, 0f,
-                0f, b, 0f, 0f, 0f,
-                0f, 0f, b, 0f, 0f,
-                0f, 0f, 0f, 1f, 0f
-            )
-        )
-        result.postConcat(brightMatrix)
-        return result
-    }
+    private fun buildEditColorMatrix(filter: EditFilter, brightness: Float): ColorMatrix =
+        ColorMatrix(ImageColorMath.buildColorMatrixArray(filter = filter, brightness = brightness))
 
     suspend fun createLocalTextFile(fileName: String, content: String, folderName: String = "Texte"): Long =
         withContext(Dispatchers.IO) {

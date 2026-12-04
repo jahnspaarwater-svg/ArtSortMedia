@@ -22,6 +22,7 @@ enum class SettingsAnchor {
     PLAYER_BARS,
     PLAYLISTS,
     GESTURES,
+    CONTEXT_MENU,
     VIEWERS,
     TEXT_OVERLAY,
     FILE_MANAGER
@@ -35,9 +36,192 @@ enum class DuplicatePolicy(val label: String) {
 
 enum class EditFilter(val label: String) {
     NONE("Original"),
-    GRAYSCALE("Graustufen"),
+    VIVID("Lebendig"),
+    WARM("Warm"),
+    COOL("Kühl"),
+    VINTAGE("Vintage"),
+    GRAYSCALE("S/W"),
+    NOIR("Noir"),
     SEPIA("Sepia"),
-    INVERT("Invertieren")
+    INVERT("Invert")
+}
+
+enum class CropAspect(val label: String, val ratio: Float?) {
+    FREE("Frei", null),
+    SQUARE_1_1("1:1", 1f),
+    CLASSIC_4_3("4:3", 4f / 3f),
+    WIDE_16_9("16:9", 16f / 9f),
+    PORTRAIT_9_16("9:16", 9f / 16f)
+}
+
+enum class ImageExportFormat(val label: String, val ext: String, val mime: String) {
+    JPG("JPG", ".jpg", "image/jpeg"),
+    PNG("PNG", ".png", "image/png")
+}
+
+data class ImageEditOptions(
+    val rotation: Float = 0f,
+    val flipH: Boolean = false,
+    val flipV: Boolean = false,
+    val cropAspect: CropAspect = CropAspect.FREE,
+    val filter: EditFilter = EditFilter.NONE,
+    val brightness: Float = 1.0f,
+    val contrast: Float = 1.0f,
+    val saturation: Float = 1.0f,
+    val warmth: Float = 0.0f,
+    val vignette: Float = 0.0f,
+    val overlayText: String = "",
+    val overlayTextColorHex: Long = 0xFFFFFFFFL,
+    val exportFormat: ImageExportFormat = ImageExportFormat.JPG
+)
+
+/**
+ * Shared 4x5 Android/Compose ColorMatrix builder so live preview and exported Bitmap match cleanly.
+ */
+object ImageColorMath {
+    fun buildColorMatrixArray(
+        filter: EditFilter,
+        brightness: Float = 1.0f,
+        contrast: Float = 1.0f,
+        saturation: Float = 1.0f,
+        warmth: Float = 0.0f
+    ): FloatArray {
+        val cm = android.graphics.ColorMatrix()
+        when (filter) {
+            EditFilter.NONE -> Unit
+            EditFilter.VIVID -> {
+                val sat = android.graphics.ColorMatrix().apply { setSaturation(1.45f) }
+                val c = 1.12f
+                val t = (-0.5f * c + 0.5f) * 255f
+                val con = android.graphics.ColorMatrix(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, t,
+                        0f, c, 0f, 0f, t,
+                        0f, 0f, c, 0f, t,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+                cm.postConcat(sat)
+                cm.postConcat(con)
+            }
+            EditFilter.WARM -> {
+                cm.set(
+                    floatArrayOf(
+                        1.14f, 0f, 0f, 0f, 10f,
+                        0f, 1.03f, 0f, 0f, 4f,
+                        0f, 0f, 0.86f, 0f, -8f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+            EditFilter.COOL -> {
+                cm.set(
+                    floatArrayOf(
+                        0.88f, 0f, 0f, 0f, -6f,
+                        0f, 1.02f, 0f, 0f, 4f,
+                        0f, 0f, 1.16f, 0f, 12f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+            EditFilter.VINTAGE -> {
+                cm.set(
+                    floatArrayOf(
+                        0.92f, 0.16f, 0.08f, 0f, 12f,
+                        0.06f, 0.88f, 0.08f, 0f, 8f,
+                        0.04f, 0.10f, 0.76f, 0f, 16f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+            EditFilter.GRAYSCALE -> cm.setSaturation(0f)
+            EditFilter.NOIR -> {
+                cm.setSaturation(0f)
+                val c = 1.38f
+                val t = (-0.5f * c + 0.5f) * 255f - 10f
+                cm.postConcat(
+                    android.graphics.ColorMatrix(
+                        floatArrayOf(
+                            c, 0f, 0f, 0f, t,
+                            0f, c, 0f, 0f, t,
+                            0f, 0f, c, 0f, t,
+                            0f, 0f, 0f, 1f, 0f
+                        )
+                    )
+                )
+            }
+            EditFilter.SEPIA -> {
+                cm.set(
+                    floatArrayOf(
+                        0.393f, 0.769f, 0.189f, 0f, 0f,
+                        0.349f, 0.686f, 0.168f, 0f, 0f,
+                        0.272f, 0.534f, 0.131f, 0f, 0f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+            EditFilter.INVERT -> {
+                cm.set(
+                    floatArrayOf(
+                        -1f, 0f, 0f, 0f, 255f,
+                        0f, -1f, 0f, 0f, 255f,
+                        0f, 0f, -1f, 0f, 255f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            }
+        }
+
+        val satVal = saturation.coerceIn(0f, 2.0f)
+        if (kotlin.math.abs(satVal - 1.0f) > 0.01f && filter != EditFilter.GRAYSCALE && filter != EditFilter.NOIR) {
+            cm.postConcat(android.graphics.ColorMatrix().apply { setSaturation(satVal) })
+        }
+
+        val c = contrast.coerceIn(0.5f, 1.6f)
+        if (kotlin.math.abs(c - 1.0f) > 0.01f) {
+            val t = (-0.5f * c + 0.5f) * 255f
+            cm.postConcat(
+                android.graphics.ColorMatrix(
+                    floatArrayOf(
+                        c, 0f, 0f, 0f, t,
+                        0f, c, 0f, 0f, t,
+                        0f, 0f, c, 0f, t,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+
+        val w = warmth.coerceIn(-0.4f, 0.4f)
+        if (kotlin.math.abs(w) > 0.01f) {
+            cm.postConcat(
+                android.graphics.ColorMatrix(
+                    floatArrayOf(
+                        1f + w * 0.35f, 0f, 0f, 0f, w * 24f,
+                        0f, 1f + w * 0.08f, 0f, 0f, w * 6f,
+                        0f, 0f, 1f - w * 0.35f, 0f, -w * 24f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+
+        val b = brightness.coerceIn(0.4f, 1.6f)
+        if (kotlin.math.abs(b - 1.0f) > 0.01f) {
+            cm.postConcat(
+                android.graphics.ColorMatrix(
+                    floatArrayOf(
+                        b, 0f, 0f, 0f, 0f,
+                        0f, b, 0f, 0f, 0f,
+                        0f, 0f, b, 0f, 0f,
+                        0f, 0f, 0f, 1f, 0f
+                    )
+                )
+            )
+        }
+
+        return cm.array.copyOf()
+    }
 }
 
 data class AppSettings(
@@ -81,6 +265,20 @@ data class AppSettings(
     val holdMarkMs: Int = 500,
     val showMediaSwitcherBar: Boolean = true,
     val textTwoFingerListGesture: Boolean = true,
+    val twoFingerContextMenuEnabled: Boolean = true,
+    // Customizable Right-Click / Two-Finger Context Menu (Minimal defaults: Rename + Hashtags/Metadata only!)
+    val ctxShowRename: Boolean = true,
+    val ctxShowMetadataTags: Boolean = true,
+    val ctxShowQuickAssignStrip: Boolean = false,
+    val ctxShowJumpToFolder: Boolean = false,
+    val ctxShowOpenInEditor: Boolean = false,
+    val ctxShowLinkedNote: Boolean = false,
+    val ctxShowInsertStudio: Boolean = false,
+    val ctxShowDuplicate: Boolean = false,
+    val ctxShowCopyInfo: Boolean = false,
+    val ctxShowShare: Boolean = false,
+    val ctxShowProperties: Boolean = false,
+    val ctxShowDelete: Boolean = false,
     val blockSystemBackEdge: Boolean = false,
     val hapticFeedbackEnabled: Boolean = true,
     val confirmBeforeExit: Boolean = false,
@@ -160,6 +358,19 @@ class SettingsRepository(private val context: Context) {
         val HOLD_MARK_MS = intPreferencesKey("hold_mark_ms")
         val SHOW_SWITCHER = booleanPreferencesKey("show_media_switcher_bar")
         val TEXT_TWO_FINGER = booleanPreferencesKey("text_two_finger_list")
+        val TWO_FINGER_CONTEXT_MENU = booleanPreferencesKey("two_finger_context_menu")
+        val CTX_SHOW_RENAME = booleanPreferencesKey("ctx_show_rename")
+        val CTX_SHOW_METADATA_TAGS = booleanPreferencesKey("ctx_show_metadata_tags")
+        val CTX_SHOW_QUICK_ASSIGN = booleanPreferencesKey("ctx_show_quick_assign")
+        val CTX_SHOW_JUMP_FOLDER = booleanPreferencesKey("ctx_show_jump_folder")
+        val CTX_SHOW_OPEN_EDITOR = booleanPreferencesKey("ctx_show_open_editor")
+        val CTX_SHOW_LINKED_NOTE = booleanPreferencesKey("ctx_show_linked_note")
+        val CTX_SHOW_INSERT_STUDIO = booleanPreferencesKey("ctx_show_insert_studio")
+        val CTX_SHOW_DUPLICATE = booleanPreferencesKey("ctx_show_duplicate")
+        val CTX_SHOW_COPY_INFO = booleanPreferencesKey("ctx_show_copy_info")
+        val CTX_SHOW_SHARE = booleanPreferencesKey("ctx_show_share")
+        val CTX_SHOW_PROPERTIES = booleanPreferencesKey("ctx_show_properties")
+        val CTX_SHOW_DELETE = booleanPreferencesKey("ctx_show_delete")
         val HAPTIC_ENABLED = booleanPreferencesKey("haptic_feedback_enabled")
         val CONFIRM_EXIT = booleanPreferencesKey("confirm_before_exit")
         val IMAGE_MAX_ZOOM = floatPreferencesKey("image_max_zoom")
@@ -231,6 +442,19 @@ class SettingsRepository(private val context: Context) {
             holdMarkMs = (p[K.HOLD_MARK_MS] ?: 500).coerceIn(250, 1500),
             showMediaSwitcherBar = p[K.SHOW_SWITCHER] ?: true,
             textTwoFingerListGesture = p[K.TEXT_TWO_FINGER] ?: true,
+            twoFingerContextMenuEnabled = p[K.TWO_FINGER_CONTEXT_MENU] ?: true,
+            ctxShowRename = p[K.CTX_SHOW_RENAME] ?: true,
+            ctxShowMetadataTags = p[K.CTX_SHOW_METADATA_TAGS] ?: true,
+            ctxShowQuickAssignStrip = p[K.CTX_SHOW_QUICK_ASSIGN] ?: false,
+            ctxShowJumpToFolder = p[K.CTX_SHOW_JUMP_FOLDER] ?: false,
+            ctxShowOpenInEditor = p[K.CTX_SHOW_OPEN_EDITOR] ?: false,
+            ctxShowLinkedNote = p[K.CTX_SHOW_LINKED_NOTE] ?: false,
+            ctxShowInsertStudio = p[K.CTX_SHOW_INSERT_STUDIO] ?: false,
+            ctxShowDuplicate = p[K.CTX_SHOW_DUPLICATE] ?: false,
+            ctxShowCopyInfo = p[K.CTX_SHOW_COPY_INFO] ?: false,
+            ctxShowShare = p[K.CTX_SHOW_SHARE] ?: false,
+            ctxShowProperties = p[K.CTX_SHOW_PROPERTIES] ?: false,
+            ctxShowDelete = p[K.CTX_SHOW_DELETE] ?: false,
             blockSystemBackEdge = p[K.BLOCK_BACK_EDGE] ?: false,
             hapticFeedbackEnabled = p[K.HAPTIC_ENABLED] ?: true,
             confirmBeforeExit = p[K.CONFIRM_EXIT] ?: false,
@@ -311,6 +535,19 @@ class SettingsRepository(private val context: Context) {
             p[K.HOLD_MARK_MS] = s.holdMarkMs.coerceIn(250, 1500)
             p[K.SHOW_SWITCHER] = s.showMediaSwitcherBar
             p[K.TEXT_TWO_FINGER] = s.textTwoFingerListGesture
+            p[K.TWO_FINGER_CONTEXT_MENU] = s.twoFingerContextMenuEnabled
+            p[K.CTX_SHOW_RENAME] = s.ctxShowRename
+            p[K.CTX_SHOW_METADATA_TAGS] = s.ctxShowMetadataTags
+            p[K.CTX_SHOW_QUICK_ASSIGN] = s.ctxShowQuickAssignStrip
+            p[K.CTX_SHOW_JUMP_FOLDER] = s.ctxShowJumpToFolder
+            p[K.CTX_SHOW_OPEN_EDITOR] = s.ctxShowOpenInEditor
+            p[K.CTX_SHOW_LINKED_NOTE] = s.ctxShowLinkedNote
+            p[K.CTX_SHOW_INSERT_STUDIO] = s.ctxShowInsertStudio
+            p[K.CTX_SHOW_DUPLICATE] = s.ctxShowDuplicate
+            p[K.CTX_SHOW_COPY_INFO] = s.ctxShowCopyInfo
+            p[K.CTX_SHOW_SHARE] = s.ctxShowShare
+            p[K.CTX_SHOW_PROPERTIES] = s.ctxShowProperties
+            p[K.CTX_SHOW_DELETE] = s.ctxShowDelete
             p[K.HAPTIC_ENABLED] = s.hapticFeedbackEnabled
             p[K.CONFIRM_EXIT] = s.confirmBeforeExit
             p[K.IMAGE_MAX_ZOOM] = s.imageMaxZoom.coerceIn(2f, 10f)
@@ -383,6 +620,19 @@ class SettingsRepository(private val context: Context) {
             put("holdMarkMs", s.holdMarkMs)
             put("showMediaSwitcherBar", s.showMediaSwitcherBar)
             put("textTwoFingerListGesture", s.textTwoFingerListGesture)
+            put("twoFingerContextMenuEnabled", s.twoFingerContextMenuEnabled)
+            put("ctxShowRename", s.ctxShowRename)
+            put("ctxShowMetadataTags", s.ctxShowMetadataTags)
+            put("ctxShowQuickAssignStrip", s.ctxShowQuickAssignStrip)
+            put("ctxShowJumpToFolder", s.ctxShowJumpToFolder)
+            put("ctxShowOpenInEditor", s.ctxShowOpenInEditor)
+            put("ctxShowLinkedNote", s.ctxShowLinkedNote)
+            put("ctxShowInsertStudio", s.ctxShowInsertStudio)
+            put("ctxShowDuplicate", s.ctxShowDuplicate)
+            put("ctxShowCopyInfo", s.ctxShowCopyInfo)
+            put("ctxShowShare", s.ctxShowShare)
+            put("ctxShowProperties", s.ctxShowProperties)
+            put("ctxShowDelete", s.ctxShowDelete)
             put("hapticFeedbackEnabled", s.hapticFeedbackEnabled)
             put("confirmBeforeExit", s.confirmBeforeExit)
             put("imageMaxZoom", s.imageMaxZoom.toDouble())
@@ -470,6 +720,19 @@ class SettingsRepository(private val context: Context) {
                 holdMarkMs = obj.optInt("holdMarkMs", current.holdMarkMs),
                 showMediaSwitcherBar = obj.optBoolean("showMediaSwitcherBar", current.showMediaSwitcherBar),
                 textTwoFingerListGesture = obj.optBoolean("textTwoFingerListGesture", current.textTwoFingerListGesture),
+                twoFingerContextMenuEnabled = obj.optBoolean("twoFingerContextMenuEnabled", current.twoFingerContextMenuEnabled),
+                ctxShowRename = obj.optBoolean("ctxShowRename", current.ctxShowRename),
+                ctxShowMetadataTags = obj.optBoolean("ctxShowMetadataTags", current.ctxShowMetadataTags),
+                ctxShowQuickAssignStrip = obj.optBoolean("ctxShowQuickAssignStrip", current.ctxShowQuickAssignStrip),
+                ctxShowJumpToFolder = obj.optBoolean("ctxShowJumpToFolder", current.ctxShowJumpToFolder),
+                ctxShowOpenInEditor = obj.optBoolean("ctxShowOpenInEditor", current.ctxShowOpenInEditor),
+                ctxShowLinkedNote = obj.optBoolean("ctxShowLinkedNote", current.ctxShowLinkedNote),
+                ctxShowInsertStudio = obj.optBoolean("ctxShowInsertStudio", current.ctxShowInsertStudio),
+                ctxShowDuplicate = obj.optBoolean("ctxShowDuplicate", current.ctxShowDuplicate),
+                ctxShowCopyInfo = obj.optBoolean("ctxShowCopyInfo", current.ctxShowCopyInfo),
+                ctxShowShare = obj.optBoolean("ctxShowShare", current.ctxShowShare),
+                ctxShowProperties = obj.optBoolean("ctxShowProperties", current.ctxShowProperties),
+                ctxShowDelete = obj.optBoolean("ctxShowDelete", current.ctxShowDelete),
                 hapticFeedbackEnabled = obj.optBoolean("hapticFeedbackEnabled", current.hapticFeedbackEnabled),
                 confirmBeforeExit = obj.optBoolean("confirmBeforeExit", current.confirmBeforeExit),
                 imageMaxZoom = obj.optDouble("imageMaxZoom", current.imageMaxZoom.toDouble()).toFloat(),

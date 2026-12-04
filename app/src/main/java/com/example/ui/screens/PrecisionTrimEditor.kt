@@ -2,7 +2,9 @@ package com.example.ui.screens
 
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
+import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.widget.VideoView
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -31,19 +33,28 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
+import androidx.compose.material.icons.filled.AudioFile
+import androidx.compose.material.icons.filled.BookmarkAdd
+import androidx.compose.material.icons.filled.CallSplit
+import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.FirstPage
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LastPage
+import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Replay
+import androidx.compose.material.icons.filled.Speed
+import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -62,6 +73,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -102,7 +114,11 @@ data class AudioTrimOptions(
     val endMs: Long,
     val fadeInMs: Long,
     val fadeOutMs: Long,
-    val gain: Float
+    val gain: Float,
+    val normalize: Boolean = false,
+    val reverse: Boolean = false,
+    val speed: Float = 1.0f,
+    val bassBoost: Float = 0.0f
 )
 
 data class VideoTrimOptions(
@@ -112,12 +128,13 @@ data class VideoTrimOptions(
 )
 
 /**
- * Simple & Ultra-Precise Audio / Video Studio Editor:
- * - Live embedded video preview OR live synced audio loop playback inside [inMs..outMs]
- * - Zoomable visual timeline (1x / 2x / 4x / 8x) with real WAV waveform or Video filmstrip frames
- * - Big tactile In / Out / Playhead draggable handles + 1-tap "In hier" / "Out hier"
- * - ±1s and ±0.1s (100ms) precision nudge buttons + "Ende prüfen (-2s)" shortcut
- * - Audio Fade-In / Fade-Out / Lautstärke-Boost; Video Mute-Export toggle
+ * Audio- & Video-Schnitt-Studio Pro:
+ * - Live embedded video preview (with preview speed 0.5x..2x) OR synced audio preview inside [inMs..outMs]
+ * - Zoomable visual timeline (1x / 2x / 4x / 8x) with real WAV waveform or Video filmstrip frames + Quick Markers
+ * - Big tactile In / Out / Playhead draggable handles + 1-tap "In hier" / "Out hier" + Loop toggle
+ * - ±1.0s, ±0.1s, ±0.05s precision nudge + "An Playhead teilen (2 Kopien)"
+ * - Audio Pro DSP: Adjustable Fade-In/Out (0..3s), Gain, Auto-Normalize, Reverse, Speed (0.5x..2x), Bass EQ
+ * - Video Pro Tools: Standbild als JPG, Nur Tonspur (.m4a) extrahieren, Stumm-Export, Vorschau-Tempo
  */
 @Composable
 fun PrecisionTrimEditorPanel(
@@ -128,6 +145,9 @@ fun PrecisionTrimEditorPanel(
     onAudioSeek: (Long) -> Unit,
     onSaveAudioTrim: (AudioTrimOptions) -> Unit,
     onSaveVideoTrim: (VideoTrimOptions) -> Unit,
+    onSplitAtPlayhead: ((splitMs: Long) -> Unit)? = null,
+    onExtractVideoSnapshot: ((timeMs: Long) -> Unit)? = null,
+    onExtractVideoAudio: ((startMs: Long, endMs: Long) -> Unit)? = null,
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -142,16 +162,25 @@ fun PrecisionTrimEditorPanel(
     var playheadMs by remember(media.id) { mutableLongStateOf(0L) }
     var activeMarker by remember(media.id) { mutableIntStateOf(0) } // 0 = Start (In), 1 = Ende (Out)
     var zoomLevel by remember(media.id) { mutableFloatStateOf(1f) } // 1f, 2f, 4f, 8f
+    var loopSelection by remember(media.id) { mutableStateOf(true) }
+    val markersMs = remember(media.id) { mutableStateListOf<Long>() }
 
     // Video local player state
     var videoPlaying by remember(media.id) { mutableStateOf(false) }
     var videoViewRef by remember(media.id) { mutableStateOf<VideoView?>(null) }
+    var videoMpRef by remember(media.id) { mutableStateOf<MediaPlayer?>(null) }
     var videoMuteExport by remember(media.id) { mutableStateOf(false) }
+    var videoPreviewSpeed by remember(media.id) { mutableFloatStateOf(1.0f) }
 
-    // Audio options
-    var fadeInEnabled by remember(media.id) { mutableStateOf(false) }
-    var fadeOutEnabled by remember(media.id) { mutableStateOf(false) }
+    // Audio Pro DSP options
+    var audioFxTab by remember(media.id) { mutableIntStateOf(0) } // 0 = Pegel & Fades, 1 = Tempo & FX
+    var fadeInMs by remember(media.id) { mutableLongStateOf(0L) }
+    var fadeOutMs by remember(media.id) { mutableLongStateOf(0L) }
     var audioGain by remember(media.id) { mutableFloatStateOf(1.0f) }
+    var audioNormalize by remember(media.id) { mutableStateOf(false) }
+    var audioReverse by remember(media.id) { mutableStateOf(false) }
+    var audioSpeed by remember(media.id) { mutableFloatStateOf(1.0f) }
+    var audioBassBoost by remember(media.id) { mutableFloatStateOf(0.0f) }
 
     // Real Waveform (for Audio) or Filmstrip frames (for Video)
     var waveformBars by remember(media.id) { mutableStateOf<List<Float>>(emptyList()) }
@@ -205,12 +234,25 @@ fun PrecisionTrimEditorPanel(
         onDispose {
             filmstripFrames.forEach { runCatching { it.recycle() } }
             runCatching { videoViewRef?.stopPlayback() }
+            videoMpRef = null
         }
     }
 
-    // Sync Audio playhead & auto-loop within [inMs..outMs]
+    // Apply live Video preview speed / mute when changed
+    LaunchedEffect(videoPreviewSpeed, videoMuteExport, videoMpRef) {
+        val mp = videoMpRef ?: return@LaunchedEffect
+        runCatching {
+            val vol = if (videoMuteExport) 0f else 1f
+            mp.setVolume(vol, vol)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                mp.playbackParams = mp.playbackParams.setSpeed(videoPreviewSpeed)
+            }
+        }
+    }
+
+    // Sync Audio playhead & optional loop within [inMs..outMs]
     val isAudioPlaying = isAudio && audioState.isPlaying
-    LaunchedEffect(isAudio, audioState.positionMs, audioState.durationMs, isAudioPlaying, inMs, outMs) {
+    LaunchedEffect(isAudio, audioState.positionMs, audioState.durationMs, isAudioPlaying, inMs, outMs, loopSelection) {
         if (isAudio) {
             if (audioState.durationMs > 500L && abs(audioState.durationMs - totalMs) > 400L) {
                 totalMs = audioState.durationMs
@@ -218,13 +260,13 @@ fun PrecisionTrimEditorPanel(
             }
             playheadMs = audioState.positionMs.coerceIn(0L, totalMs)
             if (isAudioPlaying && audioState.positionMs >= outMs - 60L) {
-                onAudioSeek(inMs)
+                if (loopSelection) onAudioSeek(inMs) else onAudioTogglePlay()
             }
         }
     }
 
-    // Sync Video playhead & auto-loop within [inMs..outMs]
-    LaunchedEffect(videoPlaying, isRealVideo, inMs, outMs, totalMs) {
+    // Sync Video playhead & optional loop within [inMs..outMs]
+    LaunchedEffect(videoPlaying, isRealVideo, inMs, outMs, totalMs, loopSelection, videoPreviewSpeed) {
         if (!isAudio && videoPlaying) {
             while (videoPlaying) {
                 delay(50L)
@@ -232,14 +274,23 @@ fun PrecisionTrimEditorPanel(
                     val v = videoViewRef
                     val cur = runCatching { v?.currentPosition?.toLong() }.getOrNull() ?: playheadMs
                     if (cur >= outMs - 60L) {
-                        runCatching { v?.seekTo(inMs.toInt()) }
-                        playheadMs = inMs
+                        if (loopSelection) {
+                            runCatching { v?.seekTo(inMs.toInt()) }
+                            playheadMs = inMs
+                        } else {
+                            videoPlaying = false
+                            runCatching { v?.pause() }
+                        }
                     } else {
                         playheadMs = cur.coerceIn(0L, totalMs)
                     }
                 } else {
-                    val next = playheadMs + 50L
-                    playheadMs = if (next >= outMs) inMs else next
+                    val next = playheadMs + (50L * videoPreviewSpeed).toLong()
+                    if (next >= outMs) {
+                        if (loopSelection) playheadMs = inMs else videoPlaying = false
+                    } else {
+                        playheadMs = next
+                    }
                 }
             }
         }
@@ -288,7 +339,9 @@ fun PrecisionTrimEditorPanel(
     }
 
     val clipDurationMs = (outMs - inMs).coerceAtLeast(0L)
+    val effectiveDurationMs = if (isAudio) (clipDurationMs / audioSpeed).toLong().coerceAtLeast(100L) else clipDurationMs
     val isCurrentlyPlaying = if (isAudio) isAudioPlaying else videoPlaying
+    val canSplitHere = playheadMs > inMs + 350L && playheadMs < outMs - 350L
 
     Surface(
         modifier = modifier
@@ -301,8 +354,8 @@ fun PrecisionTrimEditorPanel(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // 1. HEADER BAR
             Row(
@@ -317,13 +370,13 @@ fun PrecisionTrimEditorPanel(
                 }
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = if (isAudio) "Audio-Schnitt-Studio" else "Video-Schnitt-Studio",
+                        text = if (isAudio) "Audio-Studio Pro" else "Video-Studio Pro",
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold,
                         color = Color.White
                     )
                     Text(
-                        text = "${media.name} · Länge ${formatPreciseTime(clipDurationMs)}",
+                        text = "${media.name} · ${formatPreciseTime(effectiveDurationMs)}",
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         fontFamily = JetBrainsMonoFamily,
@@ -335,11 +388,17 @@ fun PrecisionTrimEditorPanel(
                     onClick = {
                         inMs = 0L
                         outMs = totalMs
-                        fadeInEnabled = false
-                        fadeOutEnabled = false
+                        fadeInMs = 0L
+                        fadeOutMs = 0L
                         audioGain = 1.0f
+                        audioNormalize = false
+                        audioReverse = false
+                        audioSpeed = 1.0f
+                        audioBassBoost = 0.0f
                         videoMuteExport = false
+                        videoPreviewSpeed = 1.0f
                         zoomLevel = 1f
+                        markersMs.clear()
                         seekPreviewTo(0L)
                     },
                     modifier = Modifier.testTag("trim_editor_reset")
@@ -353,9 +412,13 @@ fun PrecisionTrimEditorPanel(
                                 AudioTrimOptions(
                                     startMs = inMs,
                                     endMs = outMs,
-                                    fadeInMs = if (fadeInEnabled) 500L else 0L,
-                                    fadeOutMs = if (fadeOutEnabled) 500L else 0L,
-                                    gain = audioGain
+                                    fadeInMs = fadeInMs,
+                                    fadeOutMs = fadeOutMs,
+                                    gain = audioGain,
+                                    normalize = audioNormalize,
+                                    reverse = audioReverse,
+                                    speed = audioSpeed,
+                                    bassBoost = audioBassBoost
                                 )
                             )
                         } else {
@@ -383,9 +446,9 @@ fun PrecisionTrimEditorPanel(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(22.dp))
+                    .clip(RoundedCornerShape(20.dp))
                     .background(Color(0xFF070A12))
-                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(22.dp)),
+                    .border(1.dp, accent.copy(alpha = 0.28f), RoundedCornerShape(20.dp)),
                 contentAlignment = Alignment.Center
             ) {
                 if (isRealVideo) {
@@ -394,11 +457,15 @@ fun PrecisionTrimEditorPanel(
                             VideoView(ctx).apply {
                                 setVideoURI(Uri.parse(media.uriString))
                                 setOnPreparedListener { mp ->
+                                    videoMpRef = mp
                                     if (mp.duration > 500) {
                                         totalMs = mp.duration.toLong()
                                         if (outMs > totalMs) outMs = totalMs
                                     }
                                     mp.setVolume(if (videoMuteExport) 0f else 1f, if (videoMuteExport) 0f else 1f)
+                                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                        runCatching { mp.playbackParams = mp.playbackParams.setSpeed(videoPreviewSpeed) }
+                                    }
                                     seekTo(inMs.toInt())
                                     if (videoPlaying) start()
                                 }
@@ -418,14 +485,14 @@ fun PrecisionTrimEditorPanel(
                             model = Uri.parse(thumb),
                             contentDescription = media.name,
                             contentScale = ContentScale.Crop,
-                            alpha = 0.45f,
+                            alpha = 0.42f,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Box(
                             modifier = Modifier
-                                .size(68.dp)
+                                .size(60.dp)
                                 .clip(CircleShape)
                                 .background(accent.copy(alpha = 0.20f))
                                 .border(1.5.dp, accent, CircleShape),
@@ -437,20 +504,29 @@ fun PrecisionTrimEditorPanel(
                                 } else Icons.Filled.Videocam,
                                 contentDescription = null,
                                 tint = accent,
-                                modifier = Modifier.size(34.dp)
+                                modifier = Modifier.size(30.dp)
                             )
                         }
-                        Spacer(Modifier.height(10.dp))
+                        Spacer(Modifier.height(8.dp))
                         Text(
                             text = formatPreciseTime(playheadMs),
-                            style = MaterialTheme.typography.headlineMedium,
+                            style = MaterialTheme.typography.headlineSmall,
                             fontFamily = JetBrainsMonoFamily,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
+                        val fxTags = buildList {
+                            if (isAudio) {
+                                if (audioNormalize) add("NORM")
+                                if (audioReverse) add("REV")
+                                if (abs(audioSpeed - 1f) > 0.02f) add("${audioSpeed}×")
+                                if (abs(audioBassBoost) > 0.05f) add("Bass ${(audioBassBoost * 100).toInt()}%")
+                            }
+                        }
                         Text(
-                            text = "Ausschnitt: ${formatPreciseTime(inMs)} → ${formatPreciseTime(outMs)}",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = if (fxTags.isNotEmpty()) fxTags.joinToString(" · ")
+                            else "Ausschnitt: ${formatPreciseTime(inMs)} → ${formatPreciseTime(outMs)}",
+                            style = MaterialTheme.typography.labelSmall,
                             fontFamily = JetBrainsMonoFamily,
                             color = accent
                         )
@@ -463,14 +539,14 @@ fun PrecisionTrimEditorPanel(
                     color = Color.Black.copy(alpha = 0.72f),
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Text(
                         text = "${formatPreciseTime(playheadMs)} / ${formatPreciseTime(totalMs)}",
-                        style = MaterialTheme.typography.labelMedium,
+                        style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFamily,
                         color = Color.White,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
 
@@ -480,20 +556,20 @@ fun PrecisionTrimEditorPanel(
                     color = accent.copy(alpha = 0.90f),
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .padding(10.dp)
+                        .padding(8.dp)
                 ) {
                     Text(
-                        text = "✂ ${formatPreciseTime(clipDurationMs)}",
-                        style = MaterialTheme.typography.labelMedium,
+                        text = "✂ ${formatPreciseTime(effectiveDurationMs)}",
+                        style = MaterialTheme.typography.labelSmall,
                         fontFamily = JetBrainsMonoFamily,
                         fontWeight = FontWeight.Bold,
                         color = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                     )
                 }
             }
 
-            // 3. TRANSPORT + 1-TAP "IN HIER" / "OUT HIER" + "ENDE -2s"
+            // 3. TRANSPORT + "IN HIER" + PLAY + LOOP + "ENDE -2s" + "OUT HIER"
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -505,21 +581,39 @@ fun PrecisionTrimEditorPanel(
                         inMs = nextIn
                         activeMarker = 0
                     },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("trim_set_in_here")
                 ) {
-                    Icon(Icons.Filled.FirstPage, null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(3.dp))
-                    Text("In hier", style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Filled.FirstPage, null, modifier = Modifier.size(15.dp))
+                    Spacer(Modifier.width(2.dp))
+                    Text("In", style = MaterialTheme.typography.labelMedium)
                 }
 
-                // Play/Pause selection loop
+                // Loop toggle
+                Surface(
+                    onClick = { loopSelection = !loopSelection },
+                    shape = CircleShape,
+                    color = if (loopSelection) accent.copy(alpha = 0.22f) else Color(0xFF151C2C),
+                    border = BorderStroke(1.dp, if (loopSelection) accent else Color.White.copy(alpha = 0.14f)),
+                    modifier = Modifier.size(40.dp).testTag("trim_loop_toggle")
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(
+                            Icons.Filled.Loop,
+                            contentDescription = "Loop umschalten",
+                            tint = if (loopSelection) accent else Color.White.copy(alpha = 0.55f),
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+
+                // Play/Pause selection
                 Surface(
                     onClick = { togglePreviewPlay() },
                     shape = CircleShape,
                     color = accent,
                     modifier = Modifier
-                        .size(50.dp)
+                        .size(48.dp)
                         .testTag("trim_play_pause")
                 ) {
                     Box(contentAlignment = Alignment.Center) {
@@ -527,24 +621,24 @@ fun PrecisionTrimEditorPanel(
                             imageVector = if (isCurrentlyPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                             contentDescription = if (isCurrentlyPlaying) "Pause" else "Abspielen",
                             tint = MaterialTheme.colorScheme.onPrimary,
-                            modifier = Modifier.size(28.dp)
+                            modifier = Modifier.size(26.dp)
                         )
                     }
                 }
 
-                // Classic Studio shortcut: Preview last 2s before Out!
+                // Preview last 2s before Out
                 OutlinedButton(
                     onClick = {
                         val previewPos = (outMs - 2000L).coerceAtLeast(inMs)
                         seekPreviewTo(previewPos)
                         if (!isCurrentlyPlaying) togglePreviewPlay()
                     },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("trim_preview_end")
                 ) {
                     Icon(Icons.Filled.Replay, null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(3.dp))
-                    Text("Ende", style = MaterialTheme.typography.labelMedium)
+                    Text("-2s", style = MaterialTheme.typography.labelMedium)
                 }
 
                 OutlinedButton(
@@ -553,16 +647,16 @@ fun PrecisionTrimEditorPanel(
                         outMs = nextOut
                         activeMarker = 1
                     },
-                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("trim_set_out_here")
                 ) {
-                    Text("Out hier", style = MaterialTheme.typography.labelMedium)
-                    Spacer(Modifier.width(3.dp))
-                    Icon(Icons.Filled.LastPage, null, modifier = Modifier.size(16.dp))
+                    Text("Out", style = MaterialTheme.typography.labelMedium)
+                    Spacer(Modifier.width(2.dp))
+                    Icon(Icons.Filled.LastPage, null, modifier = Modifier.size(15.dp))
                 }
             }
 
-            // 4. PRECISION ZOOMABLE WAVEFORM / FILMSTRIP TIMELINE
+            // 4. PRECISION TIMELINE + MARKERS + PRO DSP / VIDEO TOOLS DOCK
             Surface(
                 shape = RoundedCornerShape(20.dp),
                 color = Color(0xFF101523),
@@ -570,40 +664,93 @@ fun PrecisionTrimEditorPanel(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier
+                        .padding(11.dp)
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    // Zoom pills + Active Marker selector
+                    // Zoom pills + Marker add + Split-at-Playhead
                     Row(
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf(1f to "1×", 2f to "2×", 4f to "4×", 8f to "8×").forEach { (z, lbl) ->
-                                val sel = zoomLevel == z
-                                Surface(
-                                    onClick = { zoomLevel = z },
-                                    shape = RoundedCornerShape(8.dp),
-                                    color = if (sel) accent else Color.White.copy(alpha = 0.08f)
+                        listOf(1f to "1×", 2f to "2×", 4f to "4×", 8f to "8×").forEach { (z, lbl) ->
+                            val sel = zoomLevel == z
+                            Surface(
+                                onClick = { zoomLevel = z },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (sel) accent else Color.White.copy(alpha = 0.08f)
+                            ) {
+                                Text(
+                                    text = lbl,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (sel) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+
+                        // Quick Chapter Marker at Playhead
+                        Surface(
+                            onClick = {
+                                if (markersMs.none { abs(it - playheadMs) < 250L }) {
+                                    markersMs.add(playheadMs)
+                                    markersMs.sort()
+                                }
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = Color(0xFF1B2438),
+                            border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.5f)),
+                            modifier = Modifier.testTag("trim_add_marker")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.BookmarkAdd, null, tint = Color(0xFFFBBF24), modifier = Modifier.size(13.dp))
+                                Spacer(Modifier.width(3.dp))
+                                Text("Marker", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFBBF24))
+                            }
+                        }
+
+                        // Split into 2 clips at Playhead
+                        if (onSplitAtPlayhead != null) {
+                            Surface(
+                                onClick = { if (canSplitHere && !isSaving) onSplitAtPlayhead(playheadMs) },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (canSplitHere) Color(0xFF1A2838) else Color(0xFF131926),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (canSplitHere) Color(0xFF38BDF8).copy(alpha = 0.65f) else Color.White.copy(alpha = 0.1f)
+                                ),
+                                modifier = Modifier.testTag("trim_split_playhead")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically
                                 ) {
+                                    Icon(
+                                        Icons.Filled.CallSplit,
+                                        null,
+                                        tint = if (canSplitHere) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.35f),
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                    Spacer(Modifier.width(3.dp))
                                     Text(
-                                        text = lbl,
+                                        "In 2 teilen",
                                         style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = if (sel) MaterialTheme.colorScheme.onPrimary else Color.White,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        color = if (canSplitHere) Color(0xFF38BDF8) else Color.White.copy(alpha = 0.35f)
                                     )
                                 }
                             }
                         }
-                        Text(
-                            text = "Griffe oder Playhead ziehen",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
                     }
 
+                    // Interactive Timeline with Markers
                     PrecisionTrimTimeline(
                         totalMs = totalMs,
                         inMs = inMs,
@@ -613,6 +760,7 @@ fun PrecisionTrimEditorPanel(
                         accent = accent,
                         waveformBars = waveformBars,
                         filmstripFrames = filmstripFrames,
+                        markersMs = markersMs,
                         onInChanged = { next ->
                             inMs = next
                             activeMarker = 0
@@ -623,12 +771,50 @@ fun PrecisionTrimEditorPanel(
                             activeMarker = 1
                             seekPreviewTo(next)
                         },
-                        onPlayheadChanged = { next ->
-                            seekPreviewTo(next)
-                        }
+                        onPlayheadChanged = { next -> seekPreviewTo(next) }
                     )
 
-                    // Active Marker Toggle (Start vs Ende) + Millisecond Nudge Steppers (-1s / -0.1s / +0.1s / +1s)
+                    // Quick Jump Marker Chips (when markers exist)
+                    if (markersMs.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            markersMs.forEachIndexed { idx, mMs ->
+                                Surface(
+                                    onClick = { seekPreviewTo(mMs) },
+                                    shape = RoundedCornerShape(8.dp),
+                                    color = Color(0xFF241E12),
+                                    border = BorderStroke(1.dp, Color(0xFFFBBF24).copy(alpha = 0.55f))
+                                ) {
+                                    Text(
+                                        text = "M${idx + 1} ${formatPreciseTime(mMs)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        color = Color(0xFFFBBF24),
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                onClick = { markersMs.clear() },
+                                shape = RoundedCornerShape(8.dp),
+                                color = Color.White.copy(alpha = 0.06f)
+                            ) {
+                                Text(
+                                    "× Alle",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.65f),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Active Marker Toggle (Start vs Ende)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -661,115 +847,298 @@ fun PrecisionTrimEditorPanel(
                         )
                     }
 
+                    // Frame-Precision Nudge Steppers (-1s / -0.1s / -0.05s / +0.05s / +0.1s / +1s)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
                         listOf(
-                            -1000L to "-1,0s",
+                            -1000L to "-1s",
                             -100L to "-0,1s",
+                            -50L to "-50ms",
+                            50L to "+50ms",
                             100L to "+0,1s",
-                            1000L to "+1,0s"
+                            1000L to "+1s"
                         ).forEach { (delta, lbl) ->
                             Surface(
                                 onClick = { nudgeActiveMarker(delta) },
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(10.dp),
                                 color = Color(0xFF1A2236),
-                                border = BorderStroke(1.dp, accent.copy(alpha = 0.30f)),
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.28f)),
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(44.dp)
+                                    .height(38.dp)
                                     .testTag("trim_nudge_$delta")
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = lbl,
-                                        style = MaterialTheme.typography.labelLarge,
+                                        style = MaterialTheme.typography.labelSmall,
                                         fontFamily = JetBrainsMonoFamily,
                                         fontWeight = FontWeight.Bold,
-                                        color = Color.White
+                                        color = Color.White,
+                                        maxLines = 1
                                     )
                                 }
                             }
                         }
                     }
 
-                    // 5. MEDIA-SPECIFIC STUDIO QUICK OPTIONS (Audio Fade & Gain / Video Mute Export)
+                    // 5. MEDIA-SPECIFIC PRO STUDIO OPTIONS
                     if (isAudio) {
                         Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             FilterChip(
-                                selected = fadeInEnabled,
-                                onClick = { fadeInEnabled = !fadeInEnabled },
-                                label = { Text("Fade-In 0,5s", style = MaterialTheme.typography.labelSmall) }
+                                selected = audioFxTab == 0,
+                                onClick = { audioFxTab = 0 },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.VolumeUp, null, modifier = Modifier.size(15.dp)) },
+                                label = { Text("Pegel & Fades", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.weight(1f)
                             )
                             FilterChip(
-                                selected = fadeOutEnabled,
-                                onClick = { fadeOutEnabled = !fadeOutEnabled },
-                                label = { Text("Fade-Out 0,5s", style = MaterialTheme.typography.labelSmall) }
+                                selected = audioFxTab == 1,
+                                onClick = { audioFxTab = 1 },
+                                leadingIcon = { Icon(Icons.Filled.Tune, null, modifier = Modifier.size(15.dp)) },
+                                label = { Text("Tempo, Bass & FX", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.weight(1f)
                             )
                         }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Icon(Icons.AutoMirrored.Filled.VolumeUp, null, tint = accent, modifier = Modifier.size(18.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Pegel ${(audioGain * 100).toInt()}%",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = JetBrainsMonoFamily,
-                                color = Color.White,
-                                modifier = Modifier.width(74.dp)
-                            )
-                            Slider(
-                                value = audioGain,
-                                onValueChange = { audioGain = it },
-                                valueRange = 0.4f..1.6f,
-                                colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(26.dp)
-                            )
-                        }
-                    } else {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            FilterChip(
-                                selected = videoMuteExport,
-                                onClick = { videoMuteExport = !videoMuteExport },
-                                leadingIcon = {
-                                    Icon(
-                                        imageVector = if (videoMuteExport) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(16.dp)
+
+                        if (audioFxTab == 0) {
+                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                TrimOptionSlider(
+                                    label = "Pegel",
+                                    valueText = "${(audioGain * 100).toInt()}%",
+                                    value = audioGain,
+                                    range = 0.3f..1.8f,
+                                    accent = accent,
+                                    onValueChange = { audioGain = it }
+                                )
+                                TrimOptionSlider(
+                                    label = "Fade-In",
+                                    valueText = String.format("%.1fs", fadeInMs / 1000.0),
+                                    value = fadeInMs.toFloat(),
+                                    range = 0f..3000f,
+                                    accent = accent,
+                                    onValueChange = { fadeInMs = ((it / 100f).toInt() * 100L) }
+                                )
+                                TrimOptionSlider(
+                                    label = "Fade-Out",
+                                    valueText = String.format("%.1fs", fadeOutMs / 1000.0),
+                                    value = fadeOutMs.toFloat(),
+                                    range = 0f..3000f,
+                                    accent = accent,
+                                    onValueChange = { fadeOutMs = ((it / 100f).toInt() * 100L) }
+                                )
+                            }
+                        } else {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    FilterChip(
+                                        selected = audioNormalize,
+                                        onClick = { audioNormalize = !audioNormalize },
+                                        leadingIcon = { Icon(Icons.Filled.GraphicEq, null, modifier = Modifier.size(15.dp)) },
+                                        label = { Text("Auto-Normalisieren", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("audio_normalize_chip")
                                     )
-                                },
-                                label = {
-                                    Text(
-                                        text = if (videoMuteExport) "Ton wird entfernt" else "Originalton behalten",
-                                        style = MaterialTheme.typography.labelSmall
+                                    FilterChip(
+                                        selected = audioReverse,
+                                        onClick = { audioReverse = !audioReverse },
+                                        leadingIcon = { Icon(Icons.Filled.SwapHoriz, null, modifier = Modifier.size(15.dp)) },
+                                        label = { Text("Rückwärts", style = MaterialTheme.typography.labelSmall) },
+                                        modifier = Modifier.testTag("audio_reverse_chip")
                                     )
                                 }
-                            )
-                            Text(
-                                text = "Verlustfreier MP4-Schnitt",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.Speed, null, tint = accent, modifier = Modifier.size(15.dp))
+                                    Text("Tempo:", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    listOf(0.5f, 0.75f, 1.0f, 1.25f, 1.5f, 2.0f).forEach { sp ->
+                                        val sel = abs(audioSpeed - sp) < 0.02f
+                                        Surface(
+                                            onClick = { audioSpeed = sp },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (sel) accent else Color(0xFF1A2236)
+                                        ) {
+                                            Text(
+                                                text = "${sp}×",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (sel) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                TrimOptionSlider(
+                                    label = "Bass EQ",
+                                    valueText = "${if (audioBassBoost >= 0) "+" else ""}${(audioBassBoost * 100).toInt()}%",
+                                    value = audioBassBoost,
+                                    range = -1.0f..1.0f,
+                                    accent = accent,
+                                    onValueChange = { audioBassBoost = it }
+                                )
+                            }
+                        }
+                    } else {
+                        // VIDEO PRO TOOLS
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                FilterChip(
+                                    selected = videoMuteExport,
+                                    onClick = { videoMuteExport = !videoMuteExport },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (videoMuteExport) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(15.dp)
+                                        )
+                                    },
+                                    label = {
+                                        Text(
+                                            text = if (videoMuteExport) "Stumm" else "Mit Ton",
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                )
+
+                                if (onExtractVideoSnapshot != null) {
+                                    Surface(
+                                        onClick = { if (!isSaving) onExtractVideoSnapshot(playheadMs) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFF152536),
+                                        border = BorderStroke(1.dp, Color(0xFF38BDF8).copy(alpha = 0.55f)),
+                                        modifier = Modifier.testTag("video_snapshot_btn")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Filled.CameraAlt, null, tint = Color(0xFF38BDF8), modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Standbild JPG", style = MaterialTheme.typography.labelSmall, color = Color(0xFF38BDF8))
+                                        }
+                                    }
+                                }
+
+                                if (onExtractVideoAudio != null && isRealVideo) {
+                                    Surface(
+                                        onClick = { if (!isSaving) onExtractVideoAudio(inMs, outMs) },
+                                        shape = RoundedCornerShape(10.dp),
+                                        color = Color(0xFF122723),
+                                        border = BorderStroke(1.dp, Color(0xFF34D399).copy(alpha = 0.55f)),
+                                        modifier = Modifier.testTag("video_extract_audio_btn")
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 7.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Icon(Icons.Filled.AudioFile, null, tint = Color(0xFF34D399), modifier = Modifier.size(15.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("Ton .m4a", style = MaterialTheme.typography.labelSmall, color = Color(0xFF34D399))
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Icon(Icons.Filled.Speed, null, tint = accent, modifier = Modifier.size(15.dp))
+                                    Text("Vorschau:", style = MaterialTheme.typography.labelSmall, color = Color.White)
+                                    listOf(0.5f, 1.0f, 1.5f, 2.0f).forEach { sp ->
+                                        val sel = abs(videoPreviewSpeed - sp) < 0.02f
+                                        Surface(
+                                            onClick = { videoPreviewSpeed = sp },
+                                            shape = RoundedCornerShape(8.dp),
+                                            color = if (sel) accent else Color(0xFF1A2236)
+                                        ) {
+                                            Text(
+                                                text = "${sp}×",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontWeight = FontWeight.Bold,
+                                                color = if (sel) MaterialTheme.colorScheme.onPrimary else Color.White,
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                                Text(
+                                    text = "Verlustfrei MP4",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun TrimOptionSlider(
+    label: String,
+    valueText: String,
+    value: Float,
+    range: ClosedFloatingPointRange<Float>,
+    accent: Color,
+    onValueChange: (Float) -> Unit
+) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            modifier = Modifier.width(62.dp)
+        )
+        Slider(
+            value = value,
+            onValueChange = onValueChange,
+            valueRange = range,
+            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+            modifier = Modifier
+                .weight(1f)
+                .height(26.dp)
+        )
+        Text(
+            text = valueText,
+            style = MaterialTheme.typography.labelSmall,
+            fontFamily = JetBrainsMonoFamily,
+            color = accent,
+            modifier = Modifier.width(46.dp)
+        )
     }
 }
 
@@ -827,6 +1196,7 @@ private fun PrecisionTrimTimeline(
     accent: Color,
     waveformBars: List<Float>,
     filmstripFrames: List<Bitmap>,
+    markersMs: List<Long>,
     onInChanged: (Long) -> Unit,
     onOutChanged: (Long) -> Unit,
     onPlayheadChanged: (Long) -> Unit
@@ -1017,6 +1387,24 @@ private fun PrecisionTrimTimeline(
                 end = Offset((outX).coerceIn(handleW / 2f, w - handleW / 2f), h * 0.70f),
                 strokeWidth = 2.5.dp.toPx()
             )
+
+            // Chapter / Quick-Jump Markers
+            markersMs.forEach { mMs ->
+                if (mMs in windowStartMs..windowEndMs) {
+                    val mx = msToX(mMs)
+                    drawLine(
+                        color = Color(0xFFFBBF24),
+                        start = Offset(mx, 0f),
+                        end = Offset(mx, h),
+                        strokeWidth = 2.dp.toPx()
+                    )
+                    drawCircle(
+                        color = Color(0xFFFBBF24),
+                        radius = 4.dp.toPx(),
+                        center = Offset(mx, h - 6.dp.toPx())
+                    )
+                }
+            }
 
             // Live Playhead Needle
             drawLine(

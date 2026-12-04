@@ -1,5 +1,6 @@
 package com.example
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
@@ -36,23 +37,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.example.data.MediaType
 import com.example.data.SettingsAnchor
+import com.example.ui.components.BatchRenameFilesDialog
 import com.example.ui.components.CreateTextFileDialog
+import com.example.ui.components.FileContextDropdownOverlay
+import com.example.ui.components.FileMetadataTagsDialog
 import com.example.ui.components.FilePreviewDialog
 import com.example.ui.components.FloatingButtonDesignerDialog
 import com.example.ui.components.FloatingModeSwitcher
 import com.example.ui.components.FloatingPlaylistBar
 import com.example.ui.components.MediaTopBar
 import com.example.ui.components.MusicPlayerBar
+import com.example.ui.components.QuickRenameAndAssignDialog
 import com.example.ui.components.SourceRecoveryReportDialog
 import com.example.ui.components.StorageAndDuplicatesDialog
 import com.example.ui.components.SwipeBindingConfigDialog
+import com.example.ui.components.twoFingerContextMenu
 import com.example.ui.screens.ConfirmDeleteCopyDialog
 import com.example.ui.screens.FileManagerPanel
 import com.example.ui.screens.FirstAssignActionDialog
@@ -115,6 +123,7 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
     val studioProject by viewModel.studioProject.collectAsStateWithLifecycle()
     val studioHistoryFlags by viewModel.studioHistoryFlags.collectAsStateWithLifecycle()
     val studioExporting by viewModel.studioExporting.collectAsStateWithLifecycle()
+    val studioSavedProjectFiles by viewModel.studioSavedProjectFiles.collectAsStateWithLifecycle()
     val recoveryReport by viewModel.recoveryReport.collectAsStateWithLifecycle()
     val mdOpenTabIds by viewModel.mdOpenTabIds.collectAsStateWithLifecycle()
     val mdActiveTabId by viewModel.mdActiveTabId.collectAsStateWithLifecycle()
@@ -122,6 +131,13 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
     val toolsLoading by viewModel.toolsLoading.collectAsStateWithLifecycle()
     val storageBreakdown by viewModel.storageBreakdown.collectAsStateWithLifecycle()
     val duplicateGroups by viewModel.duplicateGroups.collectAsStateWithLifecycle()
+    val contextMenuRequest by viewModel.contextMenuRequest.collectAsStateWithLifecycle()
+    val quickRenameTarget by viewModel.quickRenameTarget.collectAsStateWithLifecycle()
+    val batchRenameTargets by viewModel.batchRenameTargets.collectAsStateWithLifecycle()
+    val metadataDialogTargets by viewModel.metadataDialogTargets.collectAsStateWithLifecycle()
+    val allLibraryHashtags by viewModel.allLibraryHashtags.collectAsStateWithLifecycle()
+    val recentRenamePrefixes by viewModel.recentRenamePrefixes.collectAsStateWithLifecycle()
+    val clipboardManager = LocalClipboardManager.current
     val st = state.stage
 
     // Zero-permission Photo Picker & SAF Launchers
@@ -219,6 +235,10 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .twoFingerContextMenu(
+                enabled = settings.twoFingerContextMenuEnabled && !st.settingsOpen && !st.playlistManagerOpen,
+                onTrigger = viewModel::onTwoFingerTapAt
+            )
     ) {
         // =====================================================================
         // 1. PRIMARY STAGE LAYER (Bild / Video / Audio / 4x Sortier-Deck)
@@ -319,6 +339,9 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                                 onAudioSeek = viewModel::seekAudioGlobal,
                                 onSaveAudioTrim = viewModel::saveTrimmedAudioCopy,
                                 onSaveVideoTrim = viewModel::saveTrimmedVideoCopy,
+                                onSplitAtPlayhead = { splitMs -> viewModel.splitCurrentMediaAtPlayhead(isAudio = false, splitMs = splitMs) },
+                                onExtractVideoSnapshot = viewModel::extractCurrentVideoSnapshot,
+                                onExtractVideoAudio = viewModel::extractCurrentVideoAudio,
                                 onClose = { viewModel.onTopBarSwipeUp() }
                             )
                         }
@@ -492,22 +515,29 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                     allFiles = state.allFiles,
                     collections = state.collections,
                     filesByCollectionId = state.filesByCollectionId,
+                    savedProjectFiles = studioSavedProjectFiles,
                     onInsertFile = viewModel::studioInsertFile,
                     onInsertQuickText = viewModel::studioInsertQuickText,
                     onAddTrack = viewModel::studioAddTrack,
                     onRemoveTrack = viewModel::studioRemoveTrack,
                     onToggleTrackMute = viewModel::studioToggleTrackMute,
                     onToggleTrackHidden = viewModel::studioToggleTrackHidden,
+                    onToggleTrackLock = viewModel::studioToggleTrackLock,
+                    onToggleTrackSolo = viewModel::studioToggleTrackSolo,
+                    onApplyAutoDucking = viewModel::studioApplyAutoDucking,
                     onSplitClip = viewModel::studioSplitClip,
                     onDuplicateClip = viewModel::studioDuplicateClip,
                     onDeleteClip = viewModel::studioDeleteClip,
                     onMoveClip = viewModel::studioMoveClip,
+                    onMoveClipWithSnap = viewModel::studioMoveClipWithSnap,
                     onTrimClip = viewModel::studioTrimClip,
                     onUpdateClip = viewModel::studioUpdateClip,
                     onRenameProject = viewModel::studioRenameProject,
                     onUndo = viewModel::studioUndo,
                     onRedo = viewModel::studioRedo,
                     onSaveProject = viewModel::studioSaveProject,
+                    onLoadProjectFile = viewModel::studioLoadProjectFile,
+                    onNewProject = viewModel::studioCreateNewProject,
                     onExportAudioMix = viewModel::studioExportAudioMix,
                     onExportCompositeFrame = viewModel::studioExportCompositeFrame,
                     onImportFiles = {
@@ -677,7 +707,9 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                 onSwipeDown = viewModel::onTopBarSwipeDown,
                 onSwipeUp = viewModel::onTopBarSwipeUp,
                 onHoldSettings = { viewModel.openSettings(SettingsAnchor.PLAYER_BARS) },
-                onUserInteraction = viewModel::notifyUserInteraction
+                onUserInteraction = viewModel::notifyUserInteraction,
+                onTapTitleRename = viewModel::openQuickRenameForCurrent,
+                onOpenContextMenu = { viewModel.openContextMenuForCurrent() }
             )
         }
 
@@ -800,6 +832,7 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                     onAudioSeek = viewModel::seekAudioGlobal,
                     onSaveAudioTrim = viewModel::saveTrimmedAudioCopy,
                     onSaveVideoTrim = viewModel::saveTrimmedVideoCopy,
+                    onSplitAtPlayhead = { splitMs -> viewModel.splitCurrentMediaAtPlayhead(isAudio = true, splitMs = splitMs) },
                     onClose = viewModel::closeAudioEditor
                 )
             }
@@ -857,6 +890,55 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
                 onBack = viewModel::closePlaylistManager
             )
         }
+
+        // =====================================================================
+        // 8b. TWO-FINGER / RIGHT-CLICK CONTEXT MENU OVERLAY
+        // =====================================================================
+        val ctxAssignedIds = contextMenuRequest?.file?.let { f ->
+            state.membershipsByFileId[f.id].orEmpty().map { it.id }.toSet()
+        }.orEmpty()
+
+        FileContextDropdownOverlay(
+            request = contextMenuRequest,
+            settings = settings,
+            collections = state.collections,
+            assignedCollectionIds = ctxAssignedIds,
+            onDismiss = viewModel::dismissContextMenu,
+            onRenameFiles = viewModel::openRenameForFiles,
+            onEditMetadataTags = viewModel::openMetadataDialogForFiles,
+            onConfigureContextMenu = { viewModel.openSettings(SettingsAnchor.CONTEXT_MENU) },
+            onAssignCollection = viewModel::contextAssignFilesToCollection,
+            onJumpToFolder = viewModel::jumpToFileFolderInExplorer,
+            onOpenInEditor = viewModel::openFileInMatchingEditor,
+            onOpenLinkedNote = viewModel::openOrCreateLinkedNoteForMedia,
+            onInsertIntoStudio = viewModel::insertFileIntoStudioAndOpen,
+            onDuplicateFile = viewModel::duplicateFileInLibrary,
+            onToggleStar = { file ->
+                if (file.id > 0L) {
+                    viewModel.toggleStar(file)
+                    viewModel.showStatus(if (file.isStarred) "Favorit entfernt" else "Als Favorit markiert ★")
+                }
+            },
+            onCopyNameOrPath = { file, copyPath ->
+                val text = if (copyPath) file.folderPath.ifBlank { file.uriString } else file.name
+                clipboardManager.setText(AnnotatedString(text))
+                viewModel.showStatus(if (copyPath) "Pfad kopiert" else "Dateiname kopiert: ${file.name}")
+            },
+            onShareFile = { file ->
+                val shareIntent = viewModel.buildShareIntentForMedia(file)
+                if (shareIntent != null) {
+                    runCatching {
+                        context.startActivity(Intent.createChooser(shareIntent, "Teilen: ${file.name}"))
+                    }.onFailure {
+                        viewModel.showStatus("Teilen fehlgeschlagen")
+                    }
+                } else {
+                    viewModel.showStatus("Datei liegt nicht lokal zum Teilen vor")
+                }
+            },
+            onShowProperties = viewModel::openPropertiesForMediaFile,
+            onDeleteOrTrash = viewModel::trashOrDeleteMediaFiles
+        )
 
         // =====================================================================
         // 9. VISIBLE TOAST / STATUS PILL OVERLAY
@@ -971,6 +1053,57 @@ private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
             onMoveDuplicatesToTrash = viewModel::fmMoveDuplicatesToTrash,
             onOpenFile = { file -> viewModel.fmOpenFile(file) },
             onDismiss = viewModel::closeStorageAndDuplicatesTool
+        )
+    }
+
+    quickRenameTarget?.let { targetFile ->
+        QuickRenameAndAssignDialog(
+            file = targetFile,
+            collections = state.collections,
+            recentPrefixes = recentRenamePrefixes,
+            onConfirmRenameOnly = { newName ->
+                viewModel.confirmQuickRename(targetFile, newName, assignTarget = null)
+            },
+            onConfirmRenameAndAssign = { newName, collection ->
+                viewModel.confirmQuickRename(targetFile, newName, assignTarget = collection)
+            },
+            onDismiss = viewModel::dismissQuickRename
+        )
+    }
+
+    if (batchRenameTargets.isNotEmpty()) {
+        BatchRenameFilesDialog(
+            files = batchRenameTargets,
+            onConfirm = { prefix, suffix, findText, replaceText, addCounter ->
+                viewModel.confirmBatchRename(
+                    files = batchRenameTargets,
+                    prefix = prefix,
+                    suffix = suffix,
+                    findText = findText,
+                    replaceText = replaceText,
+                    addCounter = addCounter
+                )
+            },
+            onDismiss = viewModel::dismissBatchRename
+        )
+    }
+
+    if (metadataDialogTargets.isNotEmpty()) {
+        FileMetadataTagsDialog(
+            files = metadataDialogTargets,
+            librarySuggestions = allLibraryHashtags,
+            onConfirm = { tags, tagMode, noteText, noteMode, ratingOverride, writeIntoDiskFiles ->
+                viewModel.applyMetadataToFiles(
+                    files = metadataDialogTargets,
+                    tags = tags,
+                    tagMode = tagMode,
+                    noteText = noteText,
+                    noteMode = noteMode,
+                    ratingOverride = ratingOverride,
+                    writeIntoDiskFiles = writeIntoDiskFiles
+                )
+            },
+            onDismiss = viewModel::dismissMetadataDialog
         )
     }
 }

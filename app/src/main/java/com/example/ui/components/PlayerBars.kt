@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
@@ -28,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
@@ -532,6 +534,8 @@ fun MediaTopBar(
     onSwipeUp: () -> Unit,
     onHoldSettings: () -> Unit,
     onUserInteraction: () -> Unit,
+    onTapTitleRename: (() -> Unit)? = null,
+    onOpenContextMenu: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -789,35 +793,75 @@ fun MediaTopBar(
             }
         }
 
-        // Semi-transparent Title Strip below Top Bar
+        // Semi-transparent Title Strip below Top Bar (1-Tap Schnell-Umbenennen + Rechtsklick-Menü ⋮)
         if (settings.showTitleStrip) {
             Surface(
                 shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp),
                 color = Color(0xFF0C101B).copy(alpha = settings.titleStripAlpha),
-                modifier = Modifier.fillMaxWidth(0.90f)
+                modifier = Modifier.fillMaxWidth(0.92f)
             ) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(start = 10.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = title.ifBlank { mediaType.label },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(Modifier.width(8.dp))
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable(enabled = onTapTitleRename != null) {
+                                curInteract()
+                                onTapTitleRename?.invoke()
+                            }
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .testTag("title_strip_quick_rename_btn"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = title.ifBlank { mediaType.label },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (onTapTitleRename != null) {
+                            Spacer(Modifier.width(5.dp))
+                            Icon(
+                                imageVector = Icons.Default.Edit,
+                                contentDescription = "Schnell umbenennen",
+                                tint = accent.copy(alpha = 0.85f),
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(6.dp))
                     Text(
                         text = "$counterLabel · ↓ Liste",
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         fontFamily = JetBrainsMonoFamily
                     )
+                    if (onOpenContextMenu != null) {
+                        IconButton(
+                            onClick = {
+                                curInteract()
+                                onOpenContextMenu()
+                            },
+                            modifier = Modifier
+                                .size(32.dp)
+                                .testTag("top_bar_context_menu_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "Kontextmenü öffnen",
+                                tint = Color.White.copy(alpha = 0.85f),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
                 }
             }
         }

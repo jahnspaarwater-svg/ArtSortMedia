@@ -5,6 +5,9 @@ import androidx.activity.compose.BackHandler
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -43,18 +46,24 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckBox
 import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.FindReplace
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.ManageSearch
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.ViewColumn
+import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
@@ -81,6 +90,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -97,6 +107,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.MediaFileEntity
 import com.example.ui.theme.JetBrainsMonoFamily
+import kotlinx.coroutines.delay
+import kotlin.math.ceil
 
 enum class MdViewMode(val label: String) {
     EDIT("Edit"),
@@ -115,10 +127,18 @@ private sealed interface MdBlock {
     data class TaskItem(val lineIndex: Int, val checked: Boolean, val text: String) : MdBlock
     data class BulletItem(val text: String) : MdBlock
     data class Quote(val text: String) : MdBlock
+    data class Callout(val kind: String, val text: String) : MdBlock
+    data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
     data class CodeBlock(val code: String) : MdBlock
     data object Divider : MdBlock
     data class Paragraph(val text: String) : MdBlock
 }
+
+private data class GlobalNoteHit(
+    val file: MediaFileEntity,
+    val lineNumber: Int,
+    val snippet: String
+)
 
 /**
  * Lightweight Obsidian-style Markdown & Text Workspace:
@@ -201,10 +221,25 @@ fun MarkdownWorkspaceScreen(
     var findQuery by remember { mutableStateOf("") }
     var replaceQuery by remember { mutableStateOf("") }
     var caseSensitive by remember { mutableStateOf(false) }
+    var useRegex by remember { mutableStateOf(false) }
     var activeMatchIdx by remember { mutableIntStateOf(0) }
 
     var showTabPickerDialog by remember { mutableStateOf(false) }
     var showOutlineDialog by remember { mutableStateOf(false) }
+    var showTemplatesDialog by remember { mutableStateOf(false) }
+    var showGlobalSearchDialog by remember { mutableStateOf(false) }
+    var showCopyExportDialog by remember { mutableStateOf(false) }
+    var editorFontSizeSp by remember { mutableIntStateOf(14) }
+    var copyFeedback by remember { mutableStateOf<String?>(null) }
+
+    val clipboardManager = LocalClipboardManager.current
+
+    LaunchedEffect(copyFeedback) {
+        if (copyFeedback != null) {
+            delay(1800)
+            copyFeedback = null
+        }
+    }
 
     val activeId = activeFile?.id
     val currentValue = activeId?.let { drafts[it] } ?: TextFieldValue(activeFile?.textPreview.orEmpty())
@@ -255,9 +290,17 @@ fun MarkdownWorkspaceScreen(
         onSaveTab(id, txt)
     }
 
-    // Compute Find & Replace matches on active tab
-    val matchRanges = remember(currentText, findQuery, caseSensitive) {
-        findAllMatches(currentText, findQuery, caseSensitive)
+    // Compute Find & Replace matches on active tab (supports Regex + Case-Sensitive)
+    val regexValid = remember(findQuery, useRegex, caseSensitive) {
+        if (!useRegex || findQuery.isEmpty()) true
+        else runCatching {
+            val opts = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+            Regex(findQuery, opts)
+            true
+        }.getOrDefault(false)
+    }
+    val matchRanges = remember(currentText, findQuery, caseSensitive, useRegex) {
+        findAllMatches(currentText, findQuery, caseSensitive, useRegex)
     }
     LaunchedEffect(matchRanges.size) {
         if (matchRanges.isEmpty()) activeMatchIdx = 0
@@ -286,7 +329,14 @@ fun MarkdownWorkspaceScreen(
     fun replaceAllMatches() {
         val id = activeId ?: return
         if (findQuery.isEmpty() || matchRanges.isEmpty()) return
-        val nextText = currentText.replace(findQuery, replaceQuery, ignoreCase = !caseSensitive)
+        val nextText = if (useRegex) {
+            runCatching {
+                val opts = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+                Regex(findQuery, opts).replace(currentText, replaceQuery)
+            }.getOrDefault(currentText)
+        } else {
+            currentText.replace(findQuery, replaceQuery, ignoreCase = !caseSensitive)
+        }
         updateTabDraft(id, TextFieldValue(nextText, TextRange(nextText.length)))
     }
 
@@ -415,47 +465,76 @@ fun MarkdownWorkspaceScreen(
                 }
 
                 IconButton(
+                    onClick = { showGlobalSearchDialog = true },
+                    modifier = Modifier.size(38.dp).testTag("md_global_search_btn")
+                ) {
+                    Icon(
+                        Icons.Filled.ManageSearch,
+                        contentDescription = "In allen Notizen suchen",
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
                     onClick = { showFindBar = !showFindBar },
-                    modifier = Modifier.testTag("md_find_toggle_btn")
+                    modifier = Modifier.size(38.dp).testTag("md_find_toggle_btn")
                 ) {
                     Icon(
                         Icons.Filled.FindReplace,
                         contentDescription = "Suchen & Ersetzen",
-                        tint = if (showFindBar) accent else Color.White.copy(alpha = 0.85f)
+                        tint = if (showFindBar) accent else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 IconButton(
                     onClick = { showOutlineDialog = true },
-                    modifier = Modifier.testTag("md_outline_btn")
+                    modifier = Modifier.size(38.dp).testTag("md_outline_btn")
                 ) {
                     Icon(
                         Icons.AutoMirrored.Filled.FormatListBulleted,
                         contentDescription = "Gliederung & Backlinks",
-                        tint = Color.White.copy(alpha = 0.85f)
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = { showCopyExportDialog = true },
+                    enabled = activeId != null,
+                    modifier = Modifier.size(38.dp).testTag("md_copy_export_btn")
+                ) {
+                    Icon(
+                        Icons.Filled.ContentCopy,
+                        contentDescription = "Kopieren als HTML / Text",
+                        tint = if (copyFeedback != null) Color(0xFF34D399) else Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(18.dp)
                     )
                 }
 
                 IconButton(
                     onClick = onOpenExplorer,
-                    modifier = Modifier.testTag("md_open_explorer_btn")
+                    modifier = Modifier.size(38.dp).testTag("md_open_explorer_btn")
                 ) {
                     Icon(
                         Icons.Filled.FolderOpen,
                         contentDescription = "Dateiexplorer öffnen",
-                        tint = Color.White.copy(alpha = 0.85f)
+                        tint = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
 
                 IconButton(
                     onClick = { saveActiveTab() },
                     enabled = activeId != null,
-                    modifier = Modifier.testTag("md_save_btn")
+                    modifier = Modifier.size(38.dp).testTag("md_save_btn")
                 ) {
                     Icon(
                         Icons.Filled.Save,
                         contentDescription = "Speichern",
-                        tint = if (isActiveDirty) accent else Color(0xFF34D399)
+                        tint = if (isActiveDirty) accent else Color(0xFF34D399),
+                        modifier = Modifier.size(20.dp)
                     )
                 }
             }
@@ -628,6 +707,32 @@ fun MarkdownWorkspaceScreen(
                                     modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
                                 )
                             }
+                            Surface(
+                                onClick = { useRegex = !useRegex },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (useRegex) accent.copy(alpha = 0.25f) else Color(0xFF1C2438),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (!regexValid) Color(0xFFF87171) else if (useRegex) accent else Color.White.copy(alpha = 0.1f)
+                                ),
+                                modifier = Modifier.testTag("md_regex_toggle_btn")
+                            ) {
+                                Text(
+                                    text = ".*",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    color = if (!regexValid) Color(0xFFF87171) else if (useRegex) accent else Color.White.copy(alpha = 0.75f),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 6.dp)
+                                )
+                            }
+                        }
+
+                        if (useRegex && !regexValid) {
+                            Text(
+                                text = "Ungültiger Regex-Ausdruck",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFFF87171)
+                            )
                         }
 
                         Row(
@@ -707,16 +812,34 @@ fun MarkdownWorkspaceScreen(
                         )
                     }
 
+                    MdFormatChip("Vorlage") { showTemplatesDialog = true }
                     MdFormatChip("H1") { applyFormatting("# ", "", "Überschrift") }
                     MdFormatChip("H2") { applyFormatting("## ", "", "Abschnitt") }
+                    MdFormatChip("H3") { applyFormatting("### ", "", "Unterpunkt") }
                     MdFormatChip("B") { applyFormatting("**", "**", "fett") }
                     MdFormatChip("I") { applyFormatting("*", "*", "kursiv") }
+                    MdFormatChip("~~S~~") { applyFormatting("~~", "~~", "gestrichen") }
                     MdFormatChip("☑") { applyFormatting("\n- [ ] ", "", "Aufgabe") }
                     MdFormatChip("•") { applyFormatting("\n- ", "", "Punkt") }
+                    MdFormatChip("Tabelle") {
+                        applyFormatting(
+                            "\n| Spalte A | Spalte B | Status |\n| --- | --- | --- |\n| Eintrag 1 | Details | Offen |\n| Eintrag 2 | Details | Fertig |\n",
+                            "",
+                            ""
+                        )
+                    }
                     MdFormatChip("Code") { applyFormatting("`", "`", "code") }
+                    MdFormatChip("Block") { applyFormatting("\n```\n", "\n```\n", "Code-Block") }
+                    MdFormatChip("Callout") { applyFormatting("\n> [!TIP] ", "", "Wichtiger Hinweis") }
                     MdFormatChip(">") { applyFormatting("\n> ", "", "Zitat") }
+                    MdFormatChip("Datum") {
+                        val stamp = SimpleDateFormat("dd.MM.yyyy HH:mm", Locale.GERMANY).format(Date())
+                        applyFormatting(stamp, "", "")
+                    }
                     MdFormatChip("[[Link]]") { applyFormatting("[[", "]]", "Notiz") }
                     MdFormatChip("---") { applyFormatting("\n---\n", "", "") }
+                    MdFormatChip("A-") { editorFontSizeSp = (editorFontSizeSp - 1).coerceAtLeast(11) }
+                    MdFormatChip("A+") { editorFontSizeSp = (editorFontSizeSp + 1).coerceAtMost(22) }
                 }
                 HorizontalDivider(color = Color.White.copy(alpha = 0.06f))
             }
@@ -776,6 +899,7 @@ fun MarkdownWorkspaceScreen(
                                 value = currentValue,
                                 onValueChange = { updateTabDraft(activeId, it) },
                                 accent = accent,
+                                fontSizeSp = editorFontSizeSp,
                                 modifier = Modifier.fillMaxSize()
                             )
                         }
@@ -784,6 +908,7 @@ fun MarkdownWorkspaceScreen(
                             MarkdownPreviewPane(
                                 markdown = currentText,
                                 accent = accent,
+                                fontSizeSp = editorFontSizeSp,
                                 onToggleCheckbox = { lineIdx -> toggleCheckboxLine(activeId, lineIdx) },
                                 onOpenWikiLink = onOpenOrCreateWikiLink,
                                 modifier = Modifier.fillMaxSize()
@@ -798,6 +923,7 @@ fun MarkdownWorkspaceScreen(
                                     value = currentValue,
                                     onValueChange = { updateTabDraft(activeId, it) },
                                     accent = accent,
+                                    fontSizeSp = editorFontSizeSp,
                                     headerLabel = if (compareSplit) activeFile.name else "Editor",
                                     modifier = mod
                                 )
@@ -836,6 +962,7 @@ fun MarkdownWorkspaceScreen(
                                             value = secVal,
                                             onValueChange = { updateTabDraft(secFile.id, it) },
                                             accent = Color(0xFF34D399),
+                                            fontSizeSp = editorFontSizeSp,
                                             modifier = Modifier.weight(1f).fillMaxWidth()
                                         )
                                     }
@@ -843,6 +970,7 @@ fun MarkdownWorkspaceScreen(
                                     MarkdownPreviewPane(
                                         markdown = currentText,
                                         accent = accent,
+                                        fontSizeSp = editorFontSizeSp,
                                         headerLabel = "Live-Vorschau",
                                         onToggleCheckbox = { lineIdx -> toggleCheckboxLine(activeId, lineIdx) },
                                         onOpenWikiLink = onOpenOrCreateWikiLink,
@@ -869,13 +997,19 @@ fun MarkdownWorkspaceScreen(
                 }
 
                 // =============================================================
-                // 6. BOTTOM STATUS BAR (Words · Chars · Lines · Save Status)
+                // 6. BOTTOM STATUS BAR (Words · Read Time · Task Progress · Save Status)
                 // =============================================================
                 val wordCount = remember(currentText) {
                     currentText.trim().takeIf { it.isNotEmpty() }?.split(Regex("\\s+"))?.size ?: 0
                 }
-                val lineCount = remember(currentText) {
-                    if (currentText.isEmpty()) 0 else currentText.count { it == '\n' } + 1
+                val readMins = remember(wordCount) {
+                    if (wordCount == 0) 0 else ceil(wordCount / 200.0).toInt().coerceAtLeast(1)
+                }
+                val taskStats = remember(currentText) {
+                    val lines = currentText.split("\n")
+                    val done = lines.count { val t = it.trimStart(); t.startsWith("- [x] ") || t.startsWith("- [X] ") }
+                    val open = lines.count { it.trimStart().startsWith("- [ ] ") }
+                    done to (done + open)
                 }
                 Row(
                     modifier = Modifier
@@ -885,12 +1019,41 @@ fun MarkdownWorkspaceScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = "$wordCount Wörter · ${currentText.length} Zeichen · $lineCount Zeilen",
-                        style = MaterialTheme.typography.labelSmall,
-                        fontFamily = JetBrainsMonoFamily,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.weight(1f).horizontalScroll(rememberScrollState())
+                    ) {
+                        Text(
+                            text = "$wordCount W · ~${readMins}m · ${editorFontSizeSp}sp",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontFamily = JetBrainsMonoFamily,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        if (taskStats.second > 0) {
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = if (taskStats.first == taskStats.second) Color(0xFF34D399).copy(alpha = 0.2f) else accent.copy(alpha = 0.18f)
+                            ) {
+                                Text(
+                                    text = "☑ ${taskStats.first}/${taskStats.second}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (taskStats.first == taskStats.second) Color(0xFF34D399) else accent,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        if (copyFeedback != null) {
+                            Text(
+                                text = copyFeedback!!,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color(0xFF34D399),
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
                     Text(
                         text = if (isActiveDirty) "● Ungespeichert" else "✓ Gespeichert",
                         style = MaterialTheme.typography.labelSmall,
@@ -1081,6 +1244,227 @@ fun MarkdownWorkspaceScreen(
             }
         )
     }
+
+    // =========================================================================
+    // DIALOG: VORLAGEN (TEMPLATES)
+    // =========================================================================
+    if (showTemplatesDialog && activeId != null) {
+        val today = remember { SimpleDateFormat("dd.MM.yyyy", Locale.GERMANY).format(Date()) }
+        val templates = remember(today) {
+            listOf(
+                "Tagesnotiz ($today)" to "# Tagesnotiz · $today\n\n## Fokus heute\n- [ ] Wichtigste Aufgabe\n- [ ] Zweite Priorität\n\n## Notizen & Ideen\n- \n\n> [!TIP] Rückblick am Abend festhalten\n",
+                "Checkliste" to "## Checkliste\n- [ ] Schritt 1 vorbereiten\n- [ ] Materialien prüfen\n- [ ] Review abschließen\n- [ ] Final exportieren\n",
+                "Meeting-Notiz" to "# Meeting · $today\n\n**Teilnehmer:** \n**Ziel:** \n\n## Besprochene Punkte\n- \n\n## Offene Aufgaben\n- [ ] Verantwortlich: \n",
+                "Video-Skript (Studio)" to "# Video-Skript\n\n| Zeit | Szene (V1/V2) | Text / Sprecher |\n| --- | --- | --- |\n| 00:00 | Intro-Clip | Hook-Satz |\n| 00:05 | Hauptszene | Kernbotschaft |\n| 00:25 | Outro + CTA | Abschluss |\n\n> [!INFO] Audio-Track A2 für Hintergrundmusik nutzen\n",
+                "Projektplan" to "# Projektplan\n\n> [!INFO] Verknüpfe Detailnotizen mit [[Projekt-Ideen]]\n\n## Meilensteine\n- [ ] Konzept & Recherche\n- [ ] Umsetzung\n- [ ] Feinschliff & Release\n\n## Risiken & Hinweise\n> [!WARN] Pufferzeit einplanen\n"
+            )
+        }
+        AlertDialog(
+            onDismissRequest = { showTemplatesDialog = false },
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.AutoAwesome, null, tint = accent)
+                    Text("Vorlage einfügen", fontWeight = FontWeight.Bold)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    templates.forEach { (title, body) ->
+                        Surface(
+                            onClick = {
+                                applyFormatting(body, "", "")
+                                showTemplatesDialog = false
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF141B2D),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Filled.Description, null, tint = accent, modifier = Modifier.size(16.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(title, style = MaterialTheme.typography.bodyMedium, color = Color.White, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showTemplatesDialog = false }) { Text("Abbrechen") }
+            }
+        )
+    }
+
+    // =========================================================================
+    // DIALOG: GLOBALE VOLLTEXTSUCHE ÜBER ALLE NOTIZEN
+    // =========================================================================
+    if (showGlobalSearchDialog) {
+        var globalQuery by remember { mutableStateOf("") }
+        var searchHits by remember { mutableStateOf<List<GlobalNoteHit>>(emptyList()) }
+        var isSearching by remember { mutableStateOf(false) }
+
+        LaunchedEffect(globalQuery, allTextFiles) {
+            val q = globalQuery.trim()
+            if (q.length < 2) {
+                searchHits = emptyList()
+                isSearching = false
+                return@LaunchedEffect
+            }
+            isSearching = true
+            val hits = withContext(Dispatchers.IO) {
+                val collected = mutableListOf<GlobalNoteHit>()
+                allTextFiles.forEach { file ->
+                    val content = drafts[file.id]?.text ?: runCatching {
+                        val uri = Uri.parse(file.uriString)
+                        if (uri.scheme == "file" && !uri.path.isNullOrBlank()) {
+                            val f = File(uri.path!!)
+                            if (f.exists() && f.isFile && f.length() <= 1_500_000L) f.readText()
+                            else file.textPreview
+                        } else file.textPreview
+                    }.getOrDefault(file.textPreview)
+
+                    content.split("\n").forEachIndexed { idx, line ->
+                        if (line.contains(q, ignoreCase = true) && collected.size < 60) {
+                            collected += GlobalNoteHit(file, idx + 1, line.trim())
+                        }
+                    }
+                }
+                collected
+            }
+            searchHits = hits
+            isSearching = false
+        }
+
+        AlertDialog(
+            onDismissRequest = { showGlobalSearchDialog = false },
+            title = { Text("Alle Notizen durchsuchen", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = globalQuery,
+                        onValueChange = { globalQuery = it },
+                        placeholder = { Text("Begriff in allen .md/.txt suchen…") },
+                        singleLine = true,
+                        leadingIcon = { Icon(Icons.Filled.Search, null, modifier = Modifier.size(16.dp)) },
+                        modifier = Modifier.fillMaxWidth().testTag("md_global_search_input")
+                    )
+                    if (isSearching) {
+                        Text("Suche läuft…", style = MaterialTheme.typography.labelSmall, color = accent)
+                    } else if (globalQuery.trim().length < 2) {
+                        Text(
+                            "Mindestens 2 Zeichen eingeben (${allTextFiles.size} Notizen im Index).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else if (searchHits.isEmpty()) {
+                        Text("Keine Treffer gefunden.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    } else {
+                        Text("${searchHits.size} Treffer", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
+                        LazyColumn(
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 260.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            itemsIndexed(searchHits) { _, hit ->
+                                Surface(
+                                    onClick = {
+                                        onOpenExistingFile(hit.file)
+                                        showGlobalSearchDialog = false
+                                    },
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Color(0xFF141B2D),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                        Text(
+                                            text = "${hit.file.name} · Zeile ${hit.lineNumber}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = accent,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                        Text(
+                                            text = hit.snippet,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = Color.White.copy(alpha = 0.85f),
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGlobalSearchDialog = false }) { Text("Schließen") }
+            }
+        )
+    }
+
+    // =========================================================================
+    // DIALOG: KOPIEREN (MARKDOWN / KLARTEXT / HTML)
+    // =========================================================================
+    if (showCopyExportDialog && activeFile != null) {
+        AlertDialog(
+            onDismissRequest = { showCopyExportDialog = false },
+            title = { Text("Notiz kopieren", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Surface(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(currentText))
+                            copyFeedback = "Markdown kopiert ✓"
+                            showCopyExportDialog = false
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF141B2D),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("Als Markdown kopieren", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Originaltext inkl. Formatierung & Aufgaben", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(markdownToPlainText(currentText)))
+                            copyFeedback = "Klartext kopiert ✓"
+                            showCopyExportDialog = false
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF141B2D),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("Als Klartext kopieren", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Ohne Markdown-Syntax — ideal für Chats & E-Mails", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Surface(
+                        onClick = {
+                            clipboardManager.setText(AnnotatedString(markdownToHtml(currentText)))
+                            copyFeedback = "HTML kopiert ✓"
+                            showCopyExportDialog = false
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF141B2D),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text("Als HTML kopieren", style = MaterialTheme.typography.titleSmall, color = Color.White, fontWeight = FontWeight.Bold)
+                            Text("Sauberes HTML inkl. Überschriften, Listen & Tabellen", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showCopyExportDialog = false }) { Text("Abbrechen") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1107,9 +1491,11 @@ private fun MarkdownEditorPane(
     value: TextFieldValue,
     onValueChange: (TextFieldValue) -> Unit,
     accent: Color,
+    fontSizeSp: Int = 14,
     headerLabel: String? = null,
     modifier: Modifier = Modifier
 ) {
+    val lineHeightSp = (fontSizeSp * 1.5f).toInt().sp
     Column(
         modifier = modifier.background(Color(0xFF0A0D14))
     ) {
@@ -1137,8 +1523,8 @@ private fun MarkdownEditorPane(
                 onValueChange = onValueChange,
                 textStyle = TextStyle(
                     color = Color(0xFFE6ECF8),
-                    fontSize = 14.sp,
-                    lineHeight = 21.sp,
+                    fontSize = fontSizeSp.sp,
+                    lineHeight = lineHeightSp,
                     fontFamily = JetBrainsMonoFamily
                 ),
                 cursorBrush = SolidColor(accent),
@@ -1149,11 +1535,11 @@ private fun MarkdownEditorPane(
                 decorationBox = { innerTextField ->
                     if (value.text.isEmpty()) {
                         Text(
-                            text = "# Notiz schreiben…\nNutze **fett**, - [ ] Aufgaben oder [[Wiki-Links]]",
+                            text = "# Notiz schreiben…\nNutze **fett**, ~~gestrichen~~, Tabellen, - [ ] Aufgaben oder [[Wiki-Links]]",
                             style = TextStyle(
                                 color = Color.White.copy(alpha = 0.32f),
-                                fontSize = 14.sp,
-                                lineHeight = 21.sp,
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = lineHeightSp,
                                 fontFamily = JetBrainsMonoFamily
                             )
                         )
@@ -1170,6 +1556,7 @@ private fun MarkdownEditorPane(
 private fun MarkdownPreviewPane(
     markdown: String,
     accent: Color,
+    fontSizeSp: Int = 14,
     headerLabel: String? = null,
     onToggleCheckbox: (lineIndex: Int) -> Unit,
     onOpenWikiLink: (title: String) -> Unit,
@@ -1258,6 +1645,92 @@ private fun MarkdownPreviewPane(
                         }
                     }
 
+                    is MdBlock.Callout -> {
+                        val (calloutColor, calloutIcon, calloutLabel) = when (block.kind.uppercase()) {
+                            "WARN", "WARNING" -> Triple(Color(0xFFF59E0B), Icons.Filled.Warning, "HINWEIS")
+                            "INFO" -> Triple(Color(0xFF38BDF8), Icons.Filled.Info, "INFO")
+                            else -> Triple(Color(0xFF34D399), Icons.Filled.Lightbulb, "TIPP")
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = calloutColor.copy(alpha = 0.12f),
+                            border = BorderStroke(1.dp, calloutColor.copy(alpha = 0.45f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                Icon(calloutIcon, null, tint = calloutColor, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Column {
+                                    Text(
+                                        text = calloutLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = calloutColor,
+                                        fontWeight = FontWeight.ExtraBold
+                                    )
+                                    Text(
+                                        text = formatInlineMarkdown(block.text, accent),
+                                        fontSize = fontSizeSp.sp,
+                                        color = Color.White.copy(alpha = 0.92f)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    is MdBlock.Table -> {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color(0xFF111726),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .background(Color(0xFF182238))
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    block.headers.forEach { header ->
+                                        Text(
+                                            text = header,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accent,
+                                            modifier = Modifier.width(108.dp)
+                                        )
+                                    }
+                                }
+                                HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
+                                block.rows.forEachIndexed { rIdx, rowCells ->
+                                    Row(
+                                        modifier = Modifier
+                                            .background(if (rIdx % 2 == 0) Color.Transparent else Color.White.copy(alpha = 0.03f))
+                                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        block.headers.indices.forEach { cIdx ->
+                                            val cell = rowCells.getOrElse(cIdx) { "" }
+                                            Text(
+                                                text = formatInlineMarkdown(cell, accent),
+                                                fontSize = (fontSizeSp - 1).coerceAtLeast(11).sp,
+                                                color = Color.White.copy(alpha = 0.88f),
+                                                modifier = Modifier.width(108.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     is MdBlock.Quote -> {
                         Row(
                             modifier = Modifier
@@ -1274,7 +1747,7 @@ private fun MarkdownPreviewPane(
                             Spacer(Modifier.width(10.dp))
                             Text(
                                 text = formatInlineMarkdown(block.text, accent),
-                                style = MaterialTheme.typography.bodyMedium,
+                                fontSize = fontSizeSp.sp,
                                 fontStyle = FontStyle.Italic,
                                 color = Color.White.copy(alpha = 0.82f)
                             )
@@ -1290,7 +1763,7 @@ private fun MarkdownPreviewPane(
                         ) {
                             Text(
                                 text = block.code,
-                                style = MaterialTheme.typography.bodySmall,
+                                fontSize = (fontSizeSp - 1).coerceAtLeast(11).sp,
                                 fontFamily = JetBrainsMonoFamily,
                                 color = Color(0xFF7DD3FC),
                                 modifier = Modifier.padding(10.dp)
@@ -1308,8 +1781,8 @@ private fun MarkdownPreviewPane(
                     is MdBlock.Paragraph -> {
                         Text(
                             text = formatInlineMarkdown(block.text, accent),
-                            style = MaterialTheme.typography.bodyMedium,
-                            lineHeight = 22.sp,
+                            fontSize = fontSizeSp.sp,
+                            lineHeight = (fontSizeSp * 1.55f).toInt().sp,
                             color = Color.White.copy(alpha = 0.88f)
                         )
                     }
@@ -1352,8 +1825,23 @@ private fun MarkdownPreviewPane(
     }
 }
 
-private fun findAllMatches(text: String, query: String, caseSensitive: Boolean): List<IntRange> {
+private fun findAllMatches(
+    text: String,
+    query: String,
+    caseSensitive: Boolean,
+    useRegex: Boolean = false
+): List<IntRange> {
     if (query.isEmpty() || text.isEmpty()) return emptyList()
+    if (useRegex) {
+        return runCatching {
+            val opts = if (caseSensitive) emptySet() else setOf(RegexOption.IGNORE_CASE)
+            Regex(query, opts).findAll(text)
+                .map { it.range }
+                .filter { !it.isEmpty() }
+                .take(500)
+                .toList()
+        }.getOrDefault(emptyList())
+    }
     val result = mutableListOf<IntRange>()
     var start = 0
     while (start <= text.length - query.length) {
@@ -1389,13 +1877,21 @@ private fun extractWikiLinks(markdown: String): List<String> =
         .distinct()
         .toList()
 
+private val TABLE_SEP_REGEX = Regex("^\\|?(\\s*:?-+:?\\s*\\|)+\\s*:?-+:?\\s*\\|?$")
+private val CALLOUT_REGEX = Regex("^>\\s*\\[!(TIP|INFO|WARN|WARNING)]\\s*(.*)$", RegexOption.IGNORE_CASE)
+
+private fun parseTableRow(line: String): List<String> =
+    line.trim().trim('|').split('|').map { it.trim() }
+
 private fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
     val lines = markdown.split("\n")
     val blocks = mutableListOf<MdBlock>()
     var inCode = false
     val codeBuf = StringBuilder()
 
-    lines.forEachIndexed { idx, rawLine ->
+    var i = 0
+    while (i < lines.size) {
+        val rawLine = lines[i]
         val trimmed = rawLine.trim()
         if (trimmed.startsWith("```")) {
             if (inCode) {
@@ -1405,24 +1901,44 @@ private fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
             } else {
                 inCode = true
             }
-            return@forEachIndexed
+            i++
+            continue
         }
         if (inCode) {
             codeBuf.appendLine(rawLine)
-            return@forEachIndexed
+            i++
+            continue
         }
+        // Detect Markdown table (header row + separator row)
+        if (trimmed.contains('|') && i + 1 < lines.size && TABLE_SEP_REGEX.matches(lines[i + 1].trim())) {
+            val headers = parseTableRow(trimmed)
+            val rows = mutableListOf<List<String>>()
+            i += 2
+            while (i < lines.size && lines[i].trim().contains('|') && lines[i].trim().isNotEmpty()) {
+                rows += parseTableRow(lines[i])
+                i++
+            }
+            blocks += MdBlock.Table(headers, rows)
+            continue
+        }
+        val calloutMatch = CALLOUT_REGEX.matchEntire(trimmed)
         when {
             trimmed.isEmpty() -> Unit
+            calloutMatch != null -> blocks += MdBlock.Callout(
+                kind = calloutMatch.groupValues[1],
+                text = calloutMatch.groupValues[2].ifBlank { calloutMatch.groupValues[1] }
+            )
             trimmed == "---" || trimmed == "***" -> blocks += MdBlock.Divider
             trimmed.startsWith("### ") -> blocks += MdBlock.Heading(3, trimmed.removePrefix("### "))
             trimmed.startsWith("## ") -> blocks += MdBlock.Heading(2, trimmed.removePrefix("## "))
             trimmed.startsWith("# ") -> blocks += MdBlock.Heading(1, trimmed.removePrefix("# "))
-            trimmed.startsWith("- [ ] ") -> blocks += MdBlock.TaskItem(idx, false, trimmed.removePrefix("- [ ] "))
-            trimmed.startsWith("- [x] ") || trimmed.startsWith("- [X] ") -> blocks += MdBlock.TaskItem(idx, true, trimmed.drop(6))
+            trimmed.startsWith("- [ ] ") -> blocks += MdBlock.TaskItem(i, false, trimmed.removePrefix("- [ ] "))
+            trimmed.startsWith("- [x] ") || trimmed.startsWith("- [X] ") -> blocks += MdBlock.TaskItem(i, true, trimmed.drop(6))
             trimmed.startsWith("- ") || trimmed.startsWith("* ") -> blocks += MdBlock.BulletItem(trimmed.drop(2))
             trimmed.startsWith("> ") -> blocks += MdBlock.Quote(trimmed.removePrefix("> "))
             else -> blocks += MdBlock.Paragraph(rawLine)
         }
+        i++
     }
     if (inCode && codeBuf.isNotEmpty()) {
         blocks += MdBlock.CodeBlock(codeBuf.toString().trimEnd())
@@ -1430,7 +1946,7 @@ private fun parseMarkdownBlocks(markdown: String): List<MdBlock> {
     return blocks
 }
 
-private val INLINE_TOKEN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`|\\[\\[[^\\]]+\\]\\])")
+private val INLINE_TOKEN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|~~[^~]+~~|\\*[^*]+\\*|`[^`]+`|\\[\\[[^\\]]+\\]\\])")
 
 private fun formatInlineMarkdown(text: String, accent: Color): AnnotatedString = buildAnnotatedString {
     var lastIdx = 0
@@ -1442,6 +1958,11 @@ private fun formatInlineMarkdown(text: String, accent: Color): AnnotatedString =
         when {
             token.startsWith("**") && token.endsWith("**") -> {
                 withStyle(SpanStyle(fontWeight = FontWeight.Bold, color = Color.White)) {
+                    append(token.drop(2).dropLast(2))
+                }
+            }
+            token.startsWith("~~") && token.endsWith("~~") -> {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough, color = Color(0xFF94A3B8))) {
                     append(token.drop(2).dropLast(2))
                 }
             }
@@ -1479,4 +2000,49 @@ private fun formatInlineMarkdown(text: String, accent: Color): AnnotatedString =
     if (lastIdx < text.length) {
         append(text.substring(lastIdx))
     }
+}
+
+private fun markdownToPlainText(markdown: String): String =
+    markdown.lineSequence().map { line ->
+        line.trimStart()
+            .replace(Regex("^#{1,6}\\s+"), "")
+            .replace(Regex("^- \\[[ xX]]\\s+"), "• ")
+            .replace(Regex("^>\\s*(\\[![A-Za-z]+]\\s*)?"), "")
+            .replace(Regex("\\*\\*([^*]+)\\*\\*"), "$1")
+            .replace(Regex("~~([^~]+)~~"), "$1")
+            .replace(Regex("\\*([^*]+)\\*"), "$1")
+            .replace(Regex("`([^`]+)`"), "$1")
+            .replace(Regex("\\[\\[([^\\]]+)]]"), "$1")
+    }.joinToString("\n")
+
+private fun escapeHtml(raw: String): String = raw
+    .replace("&", "&amp;")
+    .replace("<", "&lt;")
+    .replace(">", "&gt;")
+
+private fun markdownToHtml(markdown: String): String {
+    val sb = StringBuilder()
+    parseMarkdownBlocks(markdown).forEach { block ->
+        when (block) {
+            is MdBlock.Heading -> sb.appendLine("<h${block.level}>${escapeHtml(block.text)}</h${block.level}>")
+            is MdBlock.TaskItem -> {
+                val mark = if (block.checked) "☑" else "☐"
+                sb.appendLine("<p>$mark ${escapeHtml(block.text)}</p>")
+            }
+            is MdBlock.BulletItem -> sb.appendLine("<li>${escapeHtml(block.text)}</li>")
+            is MdBlock.Quote -> sb.appendLine("<blockquote>${escapeHtml(block.text)}</blockquote>")
+            is MdBlock.Callout -> sb.appendLine("<blockquote><strong>${escapeHtml(block.kind.uppercase())}:</strong> ${escapeHtml(block.text)}</blockquote>")
+            is MdBlock.CodeBlock -> sb.appendLine("<pre><code>${escapeHtml(block.code)}</code></pre>")
+            MdBlock.Divider -> sb.appendLine("<hr/>")
+            is MdBlock.Table -> {
+                sb.appendLine("<table><thead><tr>${block.headers.joinToString("") { "<th>${escapeHtml(it)}</th>" }}</tr></thead><tbody>")
+                block.rows.forEach { row ->
+                    sb.appendLine("<tr>${row.joinToString("") { "<td>${escapeHtml(it)}</td>" }}</tr>")
+                }
+                sb.appendLine("</tbody></table>")
+            }
+            is MdBlock.Paragraph -> sb.appendLine("<p>${escapeHtml(block.text)}</p>")
+        }
+    }
+    return sb.toString().trim()
 }

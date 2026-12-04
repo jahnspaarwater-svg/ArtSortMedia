@@ -120,9 +120,10 @@ fun SettingsScreen(
             SettingsAnchor.PLAYER_BARS -> 1
             SettingsAnchor.PLAYLISTS -> 2
             SettingsAnchor.GESTURES -> 4
-            SettingsAnchor.VIEWERS -> 5
-            SettingsAnchor.TEXT_OVERLAY -> 6
-            SettingsAnchor.FILE_MANAGER -> 7
+            SettingsAnchor.CONTEXT_MENU -> 5
+            SettingsAnchor.VIEWERS -> 6
+            SettingsAnchor.TEXT_OVERLAY -> 7
+            SettingsAnchor.FILE_MANAGER -> 8
         }
         if (q.isEmpty()) {
             runCatching { listState.animateScrollToItem(targetIndex) }
@@ -470,6 +471,184 @@ fun SettingsScreen(
                                 subtitle = "Aktiviert 2-Schritt Rand-Einwärtswisch (Textliste → Editor)",
                                 checked = settings.blockSystemBackEdge,
                                 onCheckedChange = { c -> onUpdateSettings { it.copy(blockSystemBackEdge = c) } }
+                            )
+                        }
+                    }
+                }
+
+                // 4b. RECHTSKLICK-MENÜ (2-FINGER-TOUCH) ANPASSEN
+                if (matches("rechtsklick", "kontext", "menü", "finger", "hashtag", "metadaten", "tag", "umbenennen", "ordner", "editor", "teilen")) {
+                    item(key = "sec_context_menu") {
+                        SettingsCard(title = "Rechtsklick-Menü (2-Finger) anpassen") {
+                            ToggleSettingRow(
+                                title = "Zwei-Finger-Touch (Rechtsklick-Menü)",
+                                subtitle = "Kurzes Tippen mit 2 Fingern (oder Maus-Rechtsklick) öffnet das schlanke Datei-Menü",
+                                checked = settings.twoFingerContextMenuEnabled,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(twoFingerContextMenuEnabled = c) } }
+                            )
+
+                            Text(
+                                text = "Schnell-Vorlagen für Menü-Einträge",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = Color.White,
+                                modifier = Modifier.padding(top = 6.dp, bottom = 4.dp)
+                            )
+                            Row(
+                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                FilterChip(
+                                    selected = settings.ctxShowRename && settings.ctxShowMetadataTags &&
+                                        !settings.ctxShowQuickAssignStrip && !settings.ctxShowJumpToFolder &&
+                                        !settings.ctxShowOpenInEditor && !settings.ctxShowDuplicate && !settings.ctxShowDelete,
+                                    onClick = {
+                                        onUpdateSettings {
+                                            it.copy(
+                                                ctxShowRename = true,
+                                                ctxShowMetadataTags = true,
+                                                ctxShowQuickAssignStrip = false,
+                                                ctxShowJumpToFolder = false,
+                                                ctxShowOpenInEditor = false,
+                                                ctxShowLinkedNote = false,
+                                                ctxShowInsertStudio = false,
+                                                ctxShowDuplicate = false,
+                                                ctxShowCopyInfo = false,
+                                                ctxShowShare = false,
+                                                ctxShowProperties = false,
+                                                ctxShowDelete = false
+                                            )
+                                        }
+                                    },
+                                    label = { Text("Minimal (Standard)") },
+                                    modifier = Modifier.testTag("ctx_preset_minimal")
+                                )
+                                FilterChip(
+                                    selected = settings.ctxShowRename && settings.ctxShowMetadataTags &&
+                                        settings.ctxShowQuickAssignStrip && settings.ctxShowJumpToFolder &&
+                                        !settings.ctxShowInsertStudio && !settings.ctxShowDuplicate,
+                                    onClick = {
+                                        onUpdateSettings {
+                                            it.copy(
+                                                ctxShowRename = true,
+                                                ctxShowMetadataTags = true,
+                                                ctxShowQuickAssignStrip = true,
+                                                ctxShowJumpToFolder = true,
+                                                ctxShowOpenInEditor = false,
+                                                ctxShowLinkedNote = true,
+                                                ctxShowInsertStudio = false,
+                                                ctxShowDuplicate = false,
+                                                ctxShowCopyInfo = false,
+                                                ctxShowShare = false,
+                                                ctxShowProperties = false,
+                                                ctxShowDelete = false
+                                            )
+                                        }
+                                    },
+                                    label = { Text("Sortieren & Ideen") },
+                                    modifier = Modifier.testTag("ctx_preset_sort")
+                                )
+                                FilterChip(
+                                    selected = settings.ctxShowRename && settings.ctxShowMetadataTags &&
+                                        settings.ctxShowQuickAssignStrip && settings.ctxShowJumpToFolder &&
+                                        settings.ctxShowOpenInEditor && settings.ctxShowLinkedNote &&
+                                        settings.ctxShowInsertStudio && settings.ctxShowDuplicate &&
+                                        settings.ctxShowCopyInfo && settings.ctxShowShare &&
+                                        settings.ctxShowProperties && settings.ctxShowDelete,
+                                    onClick = {
+                                        onUpdateSettings {
+                                            it.copy(
+                                                ctxShowRename = true,
+                                                ctxShowMetadataTags = true,
+                                                ctxShowQuickAssignStrip = true,
+                                                ctxShowJumpToFolder = true,
+                                                ctxShowOpenInEditor = true,
+                                                ctxShowLinkedNote = true,
+                                                ctxShowInsertStudio = true,
+                                                ctxShowDuplicate = true,
+                                                ctxShowCopyInfo = true,
+                                                ctxShowShare = true,
+                                                ctxShowProperties = true,
+                                                ctxShowDelete = true
+                                            )
+                                        }
+                                    },
+                                    label = { Text("Alle anzeigen") },
+                                    modifier = Modifier.testTag("ctx_preset_all")
+                                )
+                            }
+
+                            Spacer(Modifier.height(6.dp))
+                            ToggleSettingRow(
+                                title = "Umbenennen (Einzel & Mehrfach)",
+                                subtitle = "Standard AN · Datei direkt oder mehrere markierte Dateien im Stapel umbenennen",
+                                checked = settings.ctxShowRename,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowRename = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Hashtags & Metadaten (#Tags, Notiz, Sterne)",
+                                subtitle = "Standard AN · Speichert #Hashtags & Infos in 1 oder mehreren Dateien gleichzeitig",
+                                checked = settings.ctxShowMetadataTags,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowMetadataTags = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Floating-Button Schnell-Zuordnung",
+                                subtitle = "Zeigt oben im Menü Chips zum direkten Einsortieren",
+                                checked = settings.ctxShowQuickAssignStrip,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowQuickAssignStrip = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Im Ordner anzeigen",
+                                subtitle = "Springt im Dateiexplorer direkt in den Speicherordner der Datei",
+                                checked = settings.ctxShowJumpToFolder,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowJumpToFolder = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Im passenden Editor öffnen",
+                                subtitle = "Öffnet Bild-, Video-, Audio- oder Markdown-Editor",
+                                checked = settings.ctxShowOpenInEditor,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowOpenInEditor = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Gedanken-Notiz (.md) verknüpfen",
+                                subtitle = "Erstellt oder öffnet eine passende Markdown-Notiz zur Datei",
+                                checked = settings.ctxShowLinkedNote,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowLinkedNote = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "In Multi-Spur-Studio einfügen",
+                                subtitle = "Legt die Datei direkt auf eine Spur im Multi-Spur-Studio",
+                                checked = settings.ctxShowInsertStudio,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowInsertStudio = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Duplizieren (Kopie erstellen)",
+                                subtitle = "Erstellt eine nummerierte Kopie im selben Ordner",
+                                checked = settings.ctxShowDuplicate,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowDuplicate = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Dateiname & Pfad kopieren",
+                                subtitle = "Kopiert den Pfad der Datei in die Zwischenablage",
+                                checked = settings.ctxShowCopyInfo,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowCopyInfo = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Teilen…",
+                                subtitle = "Öffnet das Android-Teilen-Menü für lokale Dateien",
+                                checked = settings.ctxShowShare,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowShare = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "Eigenschaften & Prüfsummen",
+                                subtitle = "Zeigt Dateigröße, Pfad, Zeitstempel & MD5/SHA-256",
+                                checked = settings.ctxShowProperties,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowProperties = c) } }
+                            )
+                            ToggleSettingRow(
+                                title = "In Papierkorb / Entfernen",
+                                subtitle = "Verschiebt gewählte Datei(en) in den Papierkorb",
+                                checked = settings.ctxShowDelete,
+                                onCheckedChange = { c -> onUpdateSettings { it.copy(ctxShowDelete = c) } }
                             )
                         }
                     }
