@@ -14,7 +14,7 @@ import androidx.room.TypeConverters
         SwipeHistoryEntity::class,
         SwipeBindingEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 @TypeConverters(SwipeDeckConverters::class)
@@ -31,7 +31,10 @@ abstract class SwipeDeckDatabase : RoomDatabase() {
                     context.applicationContext,
                     SwipeDeckDatabase::class.java,
                     "swipedeck_local.db"
-                ).build().also { INSTANCE = it }
+                )
+                    .fallbackToDestructiveMigration(dropAllTables = true)
+                    .build()
+                    .also { INSTANCE = it }
             }
         }
     }

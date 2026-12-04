@@ -1,296 +1,717 @@
 package com.example
 
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
-import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.LibraryBooks
-import androidx.compose.material.icons.filled.DarkMode
-import androidx.compose.material.icons.filled.FolderCopy
-import androidx.compose.material.icons.filled.LightMode
-import androidx.compose.material.icons.filled.Style
-import androidx.compose.material.icons.filled.UploadFile
-import androidx.compose.material.icons.outlined.FolderCopy
-import androidx.compose.material.icons.outlined.Style
-import androidx.compose.material3.Badge
-import androidx.compose.material3.BadgedBox
-import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.NavigationBar
-import androidx.compose.material3.NavigationBarItem
-import androidx.compose.material3.NavigationRail
-import androidx.compose.material3.NavigationRailItem
-import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SnackbarDuration
-import androidx.compose.material3.SnackbarHost
-import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.data.MediaType
+import com.example.data.SettingsAnchor
 import com.example.ui.components.CreateCollectionDialog
 import com.example.ui.components.CreateTextFileDialog
 import com.example.ui.components.FilePreviewDialog
+import com.example.ui.components.FloatingModeSwitcher
+import com.example.ui.components.FloatingPlaylistBar
+import com.example.ui.components.MediaTopBar
+import com.example.ui.components.MusicPlayerBar
 import com.example.ui.components.SwipeBindingConfigDialog
-import com.example.ui.screens.CollectionsScreen
-import com.example.ui.screens.FileExplorerScreen
+import com.example.ui.screens.ConfirmDeleteCopyDialog
+import com.example.ui.screens.FileManagerPanel
+import com.example.ui.screens.FirstAssignActionDialog
+import com.example.ui.screens.ImageEditPanel
+import com.example.ui.screens.ImageStageViewer
+import com.example.ui.screens.MediaListPanel
+import com.example.ui.screens.NowPlayingStage
+import com.example.ui.screens.PlaylistManagerPanel
+import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SwipeDeckScreen
-import com.example.ui.theme.AccentCoral
-import com.example.ui.theme.AccentCyan
-import com.example.ui.theme.AccentViolet
+import com.example.ui.screens.TextEdgeStrip
+import com.example.ui.screens.TextFullscreenEditor
+import com.example.ui.screens.TrackListPanel
+import com.example.ui.screens.TransparentTextOverlay
+import com.example.ui.screens.TrimEditorPanel
+import com.example.ui.screens.VideoStageViewer
 import com.example.ui.theme.SwipeDeckTheme
-import com.example.viewmodel.MainTab
-import com.example.viewmodel.SwipeDeckUiState
+import com.example.viewmodel.HybridContext
 import com.example.viewmodel.SwipeDeckViewModel
+import kotlinx.coroutines.delay
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(
-            statusBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT),
-            navigationBarStyle = SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
-        )
+        enableEdgeToEdge()
         setContent {
-            val viewModel: SwipeDeckViewModel = viewModel()
-            val state by viewModel.uiState.collectAsStateWithLifecycle()
+            val vm: SwipeDeckViewModel = viewModel()
+            val settings by vm.settings.collectAsStateWithLifecycle()
 
-            SwipeDeckTheme(darkTheme = state.isDarkTheme) {
-                SwipeDeckRootApp(
-                    state = state,
-                    viewModel = viewModel
-                )
+            // Keep screen on when requested in settings
+            DisposableEffect(settings.keepScreenOn) {
+                if (settings.keepScreenOn) {
+                    window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                } else {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                onDispose {
+                    window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+            }
+
+            SwipeDeckTheme(
+                accentColorHex = settings.accentColorHex,
+                cornerRadiusDp = settings.cornerRadiusDp,
+                oledBlack = settings.themeOledBlack
+            ) {
+                HybridStudioRoot(viewModel = vm)
             }
         }
     }
 }
 
 @Composable
-private fun SwipeDeckRootApp(
-    state: SwipeDeckUiState,
-    viewModel: SwipeDeckViewModel
-) {
-    val snackbarHostState = remember { SnackbarHostState() }
+private fun HybridStudioRoot(viewModel: SwipeDeckViewModel) {
+    val context = LocalContext.current
+    val state by viewModel.uiState.collectAsStateWithLifecycle()
+    val settings by viewModel.settings.collectAsStateWithLifecycle()
+    val fmState by viewModel.fmState.collectAsStateWithLifecycle()
+    val st = state.stage
 
+    // Zero-permission Photo Picker & SAF Launchers
+    val pickVisualMediaLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 30)
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.importMediaUris(uris, "Gerät/Galerie")
+    }
+    val openDocumentsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) viewModel.importMediaUris(uris, "Gerät/Dokumente")
+    }
+    val openFolderTreeLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        viewModel.importFolderTree(uri)
+    }
+    val exportProfileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) viewModel.exportProfileJsonToUri(uri)
+    }
+    val importProfileLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) viewModel.importProfileJsonFromUri(uri)
+    }
+
+    // Back gesture hierarchy
+    BackHandler(enabled = true) {
+        val handled = viewModel.handleSystemBack()
+        if (!handled) {
+            (context as? ComponentActivity)?.finish()
+        }
+    }
+
+    // Auto-Hide timer for player bars on Level 0
+    LaunchedEffect(st.barsVisible, st.interactionNonce, st.level, st.context, st.textOverlayOpen, settings.autoHideSeconds) {
+        if (st.barsVisible && st.level == 0 && !st.textOverlayOpen && !st.settingsOpen && !st.playlistManagerOpen && st.context != HybridContext.DECK) {
+            delay(settings.autoHideSeconds * 1000L)
+            viewModel.hideBarsByAutoHide()
+        }
+    }
+
+    // Diashow timer when running on Bild Level 0
+    LaunchedEffect(st.slideshowRunning, st.context, st.level, settings.slideshowIntervalSeconds) {
+        if (st.slideshowRunning && st.context == HybridContext.IMAGE && st.level == 0) {
+            while (true) {
+                delay(settings.slideshowIntervalSeconds * 1000L)
+                viewModel.nextImage()
+            }
+        }
+    }
+
+    // Auto-dismiss visible Toast feedback pill
     LaunchedEffect(state.statusMessage) {
-        val msg = state.statusMessage
-        if (msg != null) {
-            snackbarHostState.showSnackbar(message = msg, duration = SnackbarDuration.Short)
+        if (state.statusMessage != null) {
+            delay(2600L)
             viewModel.consumeStatusMessage()
         }
     }
 
-    // Zero-permission Google Play-compliant Android Pickers
-    val visualMediaPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.importMediaUris(uris, folderLabel = "Gerät/Galerie")
-        }
-    }
+    val isEditingText = st.textEditorOpen
+    val isInSpecialOverlay = st.settingsOpen || st.playlistManagerOpen || st.audioEditorOpen || isEditingText ||
+        ((st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO) && st.level == 2)
 
-    val multiDocumentPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments()
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            viewModel.importMediaUris(uris, folderLabel = "Gerät/Dokumente")
-        }
-    }
+    val listSideMarginDp = (settings.trackListMarginCm * 48f).coerceAtLeast(8f).dp
 
-    val folderTreePicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocumentTree()
-    ) { treeUri ->
-        viewModel.importFolderTree(treeUri)
-    }
-
-    val launchVisualPicker = {
-        visualMediaPicker.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
-        )
-    }
-
-    val launchAllDocumentsPicker = {
-        multiDocumentPicker.launch(
-            arrayOf("image/*", "video/*", "audio/*", "text/*", "application/json")
-        )
-    }
-
-    val launchFolderPicker = {
-        folderTreePicker.launch(null)
-    }
-
-    if (state.activeTab != MainTab.SWIPE && state.selectedCollectionDetailId == null) {
-        BackHandler {
-            viewModel.selectTab(MainTab.SWIPE)
-        }
-    }
-
-    BoxWithConstraints(
+    Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        MaterialTheme.colorScheme.background,
-                        MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
-                        MaterialTheme.colorScheme.background
-                    )
-                )
-            )
+            .background(MaterialTheme.colorScheme.background)
     ) {
-        val useNavigationRail = maxWidth >= 720.dp
-
-        Scaffold(
-            containerColor = Color.Transparent,
-            contentWindowInsets = WindowInsets(0, 0, 0, 0),
-            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-            topBar = {
-                SwipeDeckTopBar(
-                    unsortedCount = state.unsortedFiles.size,
-                    isDarkTheme = state.isDarkTheme,
-                    onQuickImport = launchAllDocumentsPicker,
-                    onToggleTheme = viewModel::toggleTheme
-                )
-            },
-            bottomBar = {
-                if (!useNavigationRail) {
-                    SwipeDeckBottomBar(
-                        activeTab = state.activeTab,
-                        unsortedCount = state.unsortedFiles.size,
-                        totalFilesCount = state.allFiles.size,
-                        collectionsCount = state.collections.size,
-                        onSelectTab = viewModel::selectTab
-                    )
+        // =====================================================================
+        // 1. PRIMARY STAGE LAYER (Bild / Video / Audio / 4x Sortier-Deck)
+        // =====================================================================
+        when (st.context) {
+            HybridContext.IMAGE -> {
+                when (st.level) {
+                    0 -> {
+                        val img = state.currentImage
+                        val counter = if (state.images.isNotEmpty()) "${st.imageIndex + 1}/${state.images.size}" else "0/0"
+                        ImageStageViewer(
+                            image = img,
+                            indexText = counter,
+                            settings = settings,
+                            onNext = viewModel::nextImage,
+                            onPrev = viewModel::prevImage,
+                            onSwipeUpToVideo = { viewModel.switchToMode("VIDEO") },
+                            onTapToggleBars = viewModel::toggleBarsVisibility,
+                            onHoldForEditor = viewModel::openEditorForCurrent,
+                            onZoomChanged = viewModel::setZoomed
+                        )
+                    }
+                    1 -> {
+                        MediaListPanel(
+                            mediaType = MediaType.IMAGE,
+                            items = state.images,
+                            activeIndex = st.imageIndex,
+                            collectionsByFileId = state.membershipsByFileId,
+                            selectedIds = st.listSelectedIds,
+                            sideMargin = listSideMarginDp,
+                            onSelectItem = viewModel::selectImageAt,
+                            onToggleSelect = viewModel::toggleListSelection,
+                            onSelectAll = { viewModel.selectAllInList(state.images.map { it.id }) },
+                            onSelectRange = { viewModel.selectRangeInList(state.images.map { it.id }) },
+                            onClearSelection = viewModel::clearListSelection,
+                            onBack = { viewModel.onTopBarSwipeUp() }
+                        )
+                    }
+                    else -> {
+                        val img = state.currentImage
+                        if (img != null) {
+                            ImageEditPanel(
+                                image = img,
+                                isSaving = st.isEditorSaving,
+                                onSaveCopy = viewModel::saveEditedImageCopy,
+                                onClose = { viewModel.onTopBarSwipeUp() }
+                            )
+                        }
+                    }
                 }
             }
-        ) { innerPadding ->
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(innerPadding)
-            ) {
-                if (useNavigationRail) {
-                    SwipeDeckNavRail(
-                        activeTab = state.activeTab,
-                        unsortedCount = state.unsortedFiles.size,
-                        onSelectTab = viewModel::selectTab
-                    )
+
+            HybridContext.VIDEO -> {
+                when (st.level) {
+                    0 -> {
+                        VideoStageViewer(
+                            video = state.currentVideo,
+                            isPlaying = st.videoPlaying,
+                            isMuted = st.videoMuted,
+                            isLooping = st.videoLooping,
+                            seekRequestMs = st.videoSeekRequestMs,
+                            settings = settings,
+                            onProgressUpdate = viewModel::updateVideoProgress,
+                            onSeekConsumed = viewModel::consumeVideoSeekRequest,
+                            onVideoCompleted = { if (!st.videoLooping) viewModel.nextVideo() },
+                            onNext = viewModel::nextVideo,
+                            onPrev = viewModel::prevVideo,
+                            onSwipeLeftToImage = { viewModel.switchToMode("IMAGE") },
+                            onTapToggleBars = viewModel::toggleBarsVisibility,
+                            onHoldForEditor = viewModel::openEditorForCurrent,
+                            onZoomChanged = viewModel::setZoomed
+                        )
+                    }
+                    1 -> {
+                        MediaListPanel(
+                            mediaType = MediaType.VIDEO,
+                            items = state.videos,
+                            activeIndex = st.videoIndex,
+                            collectionsByFileId = state.membershipsByFileId,
+                            selectedIds = st.listSelectedIds,
+                            sideMargin = listSideMarginDp,
+                            onSelectItem = viewModel::selectVideoAt,
+                            onToggleSelect = viewModel::toggleListSelection,
+                            onSelectAll = { viewModel.selectAllInList(state.videos.map { it.id }) },
+                            onSelectRange = { viewModel.selectRangeInList(state.videos.map { it.id }) },
+                            onClearSelection = viewModel::clearListSelection,
+                            onBack = { viewModel.onTopBarSwipeUp() }
+                        )
+                    }
+                    else -> {
+                        val vid = state.currentVideo
+                        if (vid != null) {
+                            TrimEditorPanel(
+                                media = vid,
+                                isSaving = st.isEditorSaving,
+                                onPreviewSeek = viewModel::requestVideoSeek,
+                                onSaveTrimCopy = viewModel::saveTrimmedVideoCopy,
+                                onClose = { viewModel.onTopBarSwipeUp() }
+                            )
+                        }
+                    }
                 }
+            }
 
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                ) {
-                    when (state.activeTab) {
-                        MainTab.SWIPE -> SwipeDeckScreen(
-                            state = state,
-                            onSetDeckMode = viewModel::setDeckViewMode,
-                            onSetFocusFilter = viewModel::setFocusMediaFilter,
-                            onOpenFocusForType = viewModel::openFocusForType,
-                            onDirectionalSwipe = viewModel::performDirectionalSwipe,
-                            onAssignFilesToCollection = viewModel::assignFilesToFloatingCollection,
-                            onToggleParallelSelection = viewModel::toggleParallelSelection,
-                            onSelectAllTopParallel = viewModel::selectAllTopParallelCards,
-                            onUndo = viewModel::undoLastSwipe,
-                            onResetDeck = viewModel::resetDeckForResorting,
-                            onOpenPreview = viewModel::openPreview,
-                            onToggleAudio = viewModel::toggleAudioPlayback,
-                            onSeekAudio = viewModel::seekAudio,
-                            onOpenCreateCollection = { viewModel.setCreateCollectionDialogVisible(true) },
-                            onOpenSwipeConfig = { viewModel.setSwipeBindingDialogVisible(true) },
-                            onImportFilesClick = launchAllDocumentsPicker
+            HybridContext.AUDIO -> {
+                when (st.level) {
+                    0 -> {
+                        NowPlayingStage(
+                            track = state.currentAudio,
+                            audioState = state.audioState,
+                            settings = settings,
+                            onPrevTrack = viewModel::prevAudioTrack,
+                            onNextTrack = viewModel::nextAudioTrack,
+                            onBackToList = viewModel::openAudioTrackList,
+                            onOpenAudioEditor = viewModel::openAudioEditor,
+                            onSwapThumbnail = viewModel::swapCurrentAudioThumbnail,
+                            onTapToggleBars = viewModel::toggleBarsVisibility
                         )
-
-                        MainTab.EXPLORER -> FileExplorerScreen(
-                            state = state,
-                            onSearchChange = viewModel::setExplorerSearch,
-                            onMediaFilterChange = viewModel::setExplorerMediaFilter,
-                            onFolderFilterChange = viewModel::setExplorerFolderFilter,
-                            onSortOrderChange = viewModel::setExplorerSortOrder,
-                            onToggleOnlyUnsorted = viewModel::toggleExplorerOnlyUnsorted,
-                            onToggleFileSelection = viewModel::toggleExplorerSelection,
-                            onClearSelection = viewModel::clearExplorerSelection,
-                            onSendSelectedToDeck = viewModel::sendSelectedExplorerToDeck,
-                            onAssignSelectedToCollection = viewModel::assignFilesToFloatingCollection,
-                            onOpenPreview = viewModel::openPreview,
-                            onToggleAudio = viewModel::toggleAudioPlayback,
-                            onImportPhotosVideos = launchVisualPicker,
-                            onImportAnyFiles = launchAllDocumentsPicker,
-                            onImportFolderTree = launchFolderPicker,
-                            onCreateNewTextNote = { viewModel.setCreateTextDialogVisible(true) }
+                    }
+                    1 -> {
+                        TrackListPanel(
+                            tracks = state.audios,
+                            audioState = state.audioState,
+                            collectionsByFileId = state.membershipsByFileId,
+                            selectedIds = st.listSelectedIds,
+                            sideMargin = listSideMarginDp,
+                            onPlayTrack = viewModel::playAudioTrackAt,
+                            onOpenNowPlaying = viewModel::openNowPlayingForTrack,
+                            onToggleSelect = viewModel::toggleListSelection,
+                            onSelectAll = { viewModel.selectAllInList(state.audios.map { it.id }) },
+                            onSelectRange = { viewModel.selectRangeInList(state.audios.map { it.id }) },
+                            onClearSelection = viewModel::clearListSelection,
+                            onOpenFileManager = viewModel::openFileManager,
+                            onBack = { viewModel.switchToMode("IMAGE") }
                         )
-
-                        MainTab.COLLECTIONS -> CollectionsScreen(
-                            state = state,
-                            onOpenDetail = viewModel::openCollectionDetail,
-                            onToggleFloating = viewModel::toggleCollectionFloating,
-                            onDeleteCollection = viewModel::deleteCollection,
-                            onRemoveFileFromCollection = viewModel::removeFileFromCollection,
-                            onOpenCreateCollection = { viewModel.setCreateCollectionDialogVisible(true) },
-                            onOpenPreview = viewModel::openPreview,
-                            onToggleAudio = viewModel::toggleAudioPlayback
+                    }
+                    else -> {
+                        FileManagerPanel(
+                            state = fmState,
+                            settings = settings,
+                            onNavigateToDir = viewModel::fmNavigateTo,
+                            onNavigateUp = viewModel::fmNavigateUp,
+                            onOpenFile = viewModel::fmOpenFile,
+                            onLoadCurrentFolderIntoPlayer = viewModel::fmLoadCurrentFolderIntoPlayer,
+                            onSearchChange = viewModel::fmSetSearch,
+                            onToggleGridView = { viewModel.updateSettings { it.copy(fmGridView = !it.fmGridView) } },
+                            onUpdateSort = { mode, desc, hidden ->
+                                viewModel.updateSettings { it.copy(fmSortMode = mode, fmSortDescending = desc, fmShowHidden = hidden) }
+                            },
+                            onToggleSelect = viewModel::fmToggleSelect,
+                            onSelectAll = viewModel::fmSelectAll,
+                            onSelectRange = viewModel::fmSelectRange,
+                            onClearSelection = viewModel::fmClearSelection,
+                            onCopySelected = viewModel::fmCopySelected,
+                            onCutSelected = viewModel::fmCutSelected,
+                            onPasteHere = viewModel::fmPasteHere,
+                            onClearClipboard = viewModel::fmClearClipboard,
+                            onDeleteSelected = viewModel::fmDeleteSelected,
+                            onRenameSelected = viewModel::fmRename,
+                            onCreateFolder = viewModel::fmCreateFolder,
+                            onCreateNote = { viewModel.setCreateTextDialogVisible(true) },
+                            onShareFile = { file ->
+                                viewModel.buildShareIntent(file)?.let { intent ->
+                                    runCatching { context.startActivity(android.content.Intent.createChooser(intent, "Teilen")) }
+                                }
+                            },
+                            onImportPhotoVideo = {
+                                pickVisualMediaLauncher.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
+                                )
+                            },
+                            onImportDocuments = {
+                                openDocumentsLauncher.launch(arrayOf("audio/*", "video/*", "image/*", "text/*", "application/json"))
+                            },
+                            onImportFolderTree = { openFolderTreeLauncher.launch(null) },
+                            onBack = viewModel::openAudioTrackList
                         )
                     }
                 }
             }
+
+            HybridContext.DECK -> {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .statusBarsPadding()
+                        .padding(bottom = 116.dp)
+                ) {
+                    SwipeDeckScreen(
+                        state = state,
+                        onSetDeckMode = viewModel::setDeckViewMode,
+                        onSetFocusFilter = viewModel::setFocusMediaFilter,
+                        onOpenFocusForType = viewModel::openFocusForType,
+                        onDirectionalSwipe = viewModel::performDirectionalSwipe,
+                        onAssignFilesToCollection = viewModel::assignFilesToFloatingCollection,
+                        onToggleParallelSelection = viewModel::toggleParallelSelection,
+                        onSelectAllTopParallel = viewModel::selectAllTopParallelCards,
+                        onUndo = viewModel::undoLastSwipe,
+                        onResetDeck = viewModel::resetDeckForResorting,
+                        onOpenPreview = viewModel::openPreview,
+                        onOpenSwipeConfig = { viewModel.setSwipeBindingDialogVisible(true) },
+                        onOpenCreateCollection = { viewModel.setCreateCollectionDialogVisible(true) },
+                        onImportFilesClick = {
+                            openDocumentsLauncher.launch(arrayOf("audio/*", "video/*", "image/*", "text/*", "application/json"))
+                        },
+                        onToggleAudio = viewModel::toggleAudioPlayback,
+                        onSeekAudio = viewModel::seekAudio
+                    )
+                }
+            }
+        }
+
+        // =====================================================================
+        // 2. TRANSPARENT TEXT OVERLAY (Einheit B — over running Image / Video!)
+        // =====================================================================
+        if (st.textOverlayOpen && !isInSpecialOverlay) {
+            if (st.textListOpen) {
+                MediaListPanel(
+                    mediaType = MediaType.TEXT,
+                    items = state.texts,
+                    activeIndex = st.textIndex,
+                    collectionsByFileId = state.membershipsByFileId,
+                    selectedIds = st.listSelectedIds,
+                    sideMargin = listSideMarginDp,
+                    onSelectItem = viewModel::selectTextAt,
+                    onToggleSelect = viewModel::toggleListSelection,
+                    onSelectAll = { viewModel.selectAllInList(state.texts.map { it.id }) },
+                    onSelectRange = { viewModel.selectRangeInList(state.texts.map { it.id }) },
+                    onClearSelection = viewModel::clearListSelection,
+                    onCreateNewNote = { viewModel.setCreateTextDialogVisible(true) },
+                    onBack = { viewModel.onTopBarSwipeUp() }
+                )
+            } else {
+                val txtCounter = if (state.texts.isNotEmpty()) "${st.textIndex + 1}/${state.texts.size}" else "0/0"
+                TransparentTextOverlay(
+                    textFile = state.currentText,
+                    indexLabel = txtCounter,
+                    settings = settings,
+                    onEditClick = viewModel::openTextEditor,
+                    onOpenTextList = viewModel::openTextList,
+                    onCloseOverlay = viewModel::closeTextOverlay
+                )
+            }
+        }
+
+        // =====================================================================
+        // 3. GLOBAL VERTICAL TEXT EDGE STRIPS (Left & Right Middle — NOT Corners)
+        // =====================================================================
+        if (!isInSpecialOverlay && !st.isZoomed && st.context != HybridContext.DECK) {
+            TextEdgeStrip(
+                isRightEdge = false,
+                textOverlayOpen = st.textOverlayOpen,
+                twoFingerEnabled = settings.textTwoFingerListGesture,
+                excludeSystemGesture = settings.blockSystemBackEdge,
+                swipeThresholdPx = settings.swipeThresholdPx.toFloat(),
+                onVerticalSwipeUp = viewModel::onEdgeSwipeUp,
+                onVerticalSwipeDown = viewModel::onEdgeSwipeDown,
+                onTwoFingerList = viewModel::openTextList,
+                onEdgeInward = viewModel::onEdgeInwardStep,
+                onEdgeBackClose = viewModel::closeTextOverlay,
+                modifier = Modifier.align(Alignment.CenterStart)
+            )
+            TextEdgeStrip(
+                isRightEdge = true,
+                textOverlayOpen = st.textOverlayOpen,
+                twoFingerEnabled = settings.textTwoFingerListGesture,
+                excludeSystemGesture = settings.blockSystemBackEdge,
+                swipeThresholdPx = settings.swipeThresholdPx.toFloat(),
+                onVerticalSwipeUp = viewModel::onEdgeSwipeUp,
+                onVerticalSwipeDown = viewModel::onEdgeSwipeDown,
+                onTwoFingerList = viewModel::openTextList,
+                onEdgeInward = viewModel::onEdgeInwardStep,
+                onEdgeBackClose = viewModel::closeTextOverlay,
+                modifier = Modifier.align(Alignment.CenterEnd)
+            )
+        }
+
+        // =====================================================================
+        // 4. TOP CONTEXT BAR (Bild / Video / Text — auto-hides on Level 0)
+        // =====================================================================
+        val showTopBar = !isInSpecialOverlay && !st.isZoomed && st.barsVisible &&
+            ((st.context == HybridContext.IMAGE || st.context == HybridContext.VIDEO) && st.level == 0 ||
+                (st.textOverlayOpen && !st.textListOpen))
+
+        AnimatedVisibility(
+            visible = showTopBar,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier.align(Alignment.TopCenter)
+        ) {
+            val activeTopType = when {
+                st.textOverlayOpen -> MediaType.TEXT
+                st.context == HybridContext.VIDEO -> MediaType.VIDEO
+                else -> MediaType.IMAGE
+            }
+            val topTitle = when (activeTopType) {
+                MediaType.TEXT -> state.currentText?.name ?: "Text"
+                MediaType.VIDEO -> state.currentVideo?.name ?: "Video"
+                else -> state.currentImage?.name ?: "Bild"
+            }
+            val topCounter = when (activeTopType) {
+                MediaType.TEXT -> if (state.texts.isNotEmpty()) "${st.textIndex + 1}/${state.texts.size}" else "0/0"
+                MediaType.VIDEO -> if (state.videos.isNotEmpty()) "${st.videoIndex + 1}/${state.videos.size}" else "0/0"
+                else -> if (state.images.isNotEmpty()) "${st.imageIndex + 1}/${state.images.size}" else "0/0"
+            }
+            MediaTopBar(
+                mediaType = activeTopType,
+                title = topTitle,
+                counterLabel = topCounter,
+                settings = settings,
+                slideshowRunning = st.slideshowRunning,
+                onToggleSlideshow = viewModel::toggleSlideshow,
+                videoPlaying = st.videoPlaying,
+                videoMuted = st.videoMuted,
+                videoLooping = st.videoLooping,
+                videoPosMs = st.videoPosMs,
+                videoDurMs = st.videoDurMs,
+                onToggleVideoPlay = viewModel::toggleVideoPlay,
+                onToggleVideoMute = viewModel::toggleVideoMute,
+                onToggleVideoLoop = viewModel::toggleVideoLoop,
+                onSeekVideo = viewModel::requestVideoSeek,
+                onPrev = {
+                    when (activeTopType) {
+                        MediaType.TEXT -> viewModel.prevText()
+                        MediaType.VIDEO -> viewModel.prevVideo()
+                        else -> viewModel.prevImage()
+                    }
+                },
+                onNext = {
+                    when (activeTopType) {
+                        MediaType.TEXT -> viewModel.nextText()
+                        MediaType.VIDEO -> viewModel.nextVideo()
+                        else -> viewModel.nextImage()
+                    }
+                },
+                onOpenList = viewModel::openMediaListForCurrent,
+                onOpenEditor = viewModel::openEditorForCurrent,
+                onCloseTextOverlay = viewModel::closeTextOverlay,
+                onSwipeDown = viewModel::onTopBarSwipeDown,
+                onSwipeUp = viewModel::onTopBarSwipeUp,
+                onHoldSettings = { viewModel.openSettings(SettingsAnchor.PLAYER_BARS) },
+                onUserInteraction = viewModel::notifyUserInteraction
+            )
+        }
+
+        // =====================================================================
+        // 5. TIKTOK-STYLE FLOATING PLAYLIST BUTTONS STACK (Right Edge + Aura)
+        // =====================================================================
+        val showFloatingPlaylists = !isInSpecialOverlay && !st.isZoomed && st.context != HybridContext.DECK &&
+            (st.barsVisible || st.level >= 1 || st.textOverlayOpen)
+
+        val activeMediumCols = state.activeMediumForFloating?.let { m ->
+            state.membershipsByFileId[m.id].orEmpty().map { it.id }.toSet()
+        }.orEmpty()
+
+        AnimatedVisibility(
+            visible = showFloatingPlaylists,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterEnd)
+                .padding(end = 6.dp)
+        ) {
+            FloatingPlaylistBar(
+                playlists = state.collections,
+                activeMediumCollectionIds = activeMediumCols,
+                selectedCount = if (st.level >= 1 || st.textListOpen) st.listSelectedIds.size else 0,
+                settings = settings,
+                onPlaylistTap = viewModel::onFloatingPlaylistTapped,
+                onHoldForSettings = { viewModel.openSettings(SettingsAnchor.PLAYLISTS) },
+                onOffsetSaved = viewModel::saveFloatingPlaylistOffset
+            )
+        }
+
+        // =====================================================================
+        // 6. OPTIONAL FLOATING MODE SWITCHER (Left Edge, draggable)
+        // =====================================================================
+        val showSwitcher = settings.showMediaSwitcherBar && !isInSpecialOverlay && !st.isZoomed &&
+            (st.barsVisible || st.level >= 1 || st.context == HybridContext.DECK)
+
+        val switcherActiveKey = when {
+            st.settingsOpen -> "SETTINGS"
+            st.context == HybridContext.AUDIO && st.level == 2 -> "FILES"
+            st.textOverlayOpen -> "TEXT"
+            st.context == HybridContext.VIDEO -> "VIDEO"
+            st.context == HybridContext.AUDIO -> "AUDIO"
+            st.context == HybridContext.DECK -> "DECK"
+            else -> "IMAGE"
+        }
+
+        AnimatedVisibility(
+            visible = showSwitcher,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.CenterStart)
+                .padding(start = 10.dp)
+        ) {
+            FloatingModeSwitcher(
+                activeMode = switcherActiveKey,
+                savedOffsetX = settings.switcherOffsetX,
+                savedOffsetY = settings.switcherOffsetY,
+                onSelectMode = viewModel::switchToMode,
+                onOffsetSaved = viewModel::saveSwitcherOffset
+            )
+        }
+
+        // =====================================================================
+        // 7. PERMANENT BOTTOM MUSIC PLAYER BAR (Always reachable!)
+        // =====================================================================
+        val showMusicBar = !isInSpecialOverlay && !st.isZoomed &&
+            (st.barsVisible || st.level >= 1 || st.context == HybridContext.DECK)
+
+        AnimatedVisibility(
+            visible = showMusicBar,
+            enter = fadeIn() + slideInVertically { it },
+            exit = fadeOut() + slideOutVertically { it },
+            modifier = Modifier.align(Alignment.BottomCenter)
+        ) {
+            MusicPlayerBar(
+                audioState = state.audioState,
+                settings = settings,
+                onTogglePlay = viewModel::toggleAudioPlayPause,
+                onPrevTrack = viewModel::prevAudioTrack,
+                onNextTrack = viewModel::nextAudioTrack,
+                onSeek = viewModel::seekAudioGlobal,
+                onToggleShuffle = viewModel::toggleAudioShuffle,
+                onToggleRepeatOne = viewModel::toggleAudioRepeatOne,
+                onVolumeChange = viewModel::setAudioVolume,
+                onSwipeUp = viewModel::onMusicBarSwipeUp,
+                onSwipeDown = viewModel::onMusicBarSwipeDown,
+                onHoldSettings = { viewModel.openSettings(SettingsAnchor.PLAYER_BARS) },
+                onUserInteraction = viewModel::notifyUserInteraction,
+                onOpenSettingsClick = if (st.context == HybridContext.AUDIO && st.level == 2) {
+                    { viewModel.openSettings(SettingsAnchor.TOP) }
+                } else null
+            )
+        }
+
+        // =====================================================================
+        // 8. FULLSCREEN OVERLAYS: AUDIO EDITOR / TEXT EDITOR / SETTINGS / PLAYLISTS
+        // =====================================================================
+        if (st.audioEditorOpen) {
+            state.currentAudio?.let { track ->
+                TrimEditorPanel(
+                    media = track,
+                    isSaving = st.isEditorSaving,
+                    onPreviewSeek = { viewModel.seekAudioGlobal(it) },
+                    onSaveTrimCopy = viewModel::saveTrimmedAudioCopy,
+                    onClose = viewModel::closeAudioEditor
+                )
+            }
+        }
+
+        if (st.textEditorOpen) {
+            state.currentText?.let { txt ->
+                TextFullscreenEditor(
+                    file = txt,
+                    onSave = viewModel::saveTextDocumentInPlace,
+                    onClose = viewModel::closeTextEditor
+                )
+            }
+        }
+
+        if (st.settingsOpen && !st.playlistManagerOpen) {
+            SettingsScreen(
+                settings = settings,
+                anchor = st.settingsAnchor,
+                onUpdateSettings = viewModel::updateSettings,
+                onOpenPlaylistManager = viewModel::openPlaylistManager,
+                onExportProfileJson = { exportProfileLauncher.launch("swipedeck_profil.json") },
+                onImportProfileJson = { importProfileLauncher.launch(arrayOf("application/json", "text/plain")) },
+                onBack = viewModel::closeSettings
+            )
+        }
+
+        if (st.playlistManagerOpen) {
+            PlaylistManagerPanel(
+                playlists = state.collections,
+                onCreatePlaylist = viewModel::createPlaylist,
+                onToggleFloating = viewModel::togglePlaylistFloating,
+                onChangeAction = viewModel::updatePlaylistAction,
+                onUpdateFolder = viewModel::updatePlaylistFolder,
+                onUpdateColor = viewModel::updatePlaylistColor,
+                onDeletePlaylist = viewModel::deletePlaylistById,
+                onBack = viewModel::closePlaylistManager
+            )
+        }
+
+        // =====================================================================
+        // 9. VISIBLE TOAST / STATUS PILL OVERLAY
+        // =====================================================================
+        AnimatedVisibility(
+            visible = state.statusMessage != null,
+            enter = fadeIn() + slideInVertically { -it },
+            exit = fadeOut() + slideOutVertically { -it },
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 12.dp)
+        ) {
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = Color(0xFF141A29).copy(alpha = 0.96f),
+                shadowElevation = 10.dp
+            ) {
+                Text(
+                    text = state.statusMessage.orEmpty(),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 18.dp, vertical = 9.dp)
+                )
+            }
         }
     }
 
-    // Full-screen Multimedia Preview / Editor Modal
-    state.previewFile?.let { file ->
-        FilePreviewDialog(
-            file = file,
-            allCollections = state.collections,
-            assignedCollections = state.membershipsByFileId[file.id].orEmpty(),
-            audioState = state.audioState,
-            onDismiss = { viewModel.openPreview(null) },
-            onToggleAudio = { viewModel.toggleAudioPlayback(file) },
-            onSeekAudio = { pos -> viewModel.seekAudio(file.id, pos) },
-            onAssignToCollection = { col ->
-                viewModel.assignFilesToFloatingCollection(listOf(file.id), col)
-            },
-            onRemoveFromCollection = { colId ->
-                viewModel.removeFileFromCollection(colId, file.id)
-            },
-            onToggleStar = { viewModel.toggleStar(file) },
-            onSaveText = { updated -> viewModel.saveTextDocument(file, updated) },
-            onRenameFile = { newName -> viewModel.renameFile(file, newName) },
-            onDeleteFile = { viewModel.deleteFile(file) }
+    // =========================================================================
+    // 10. DIALOGS (Z1 First Assign, Z4 Confirm Delete Copy, Deck Dialogs)
+    // =========================================================================
+    st.pendingFirstAssign?.let { pending ->
+        FirstAssignActionDialog(
+            playlist = pending.playlist,
+            itemCount = pending.fileIds.size,
+            onSelectAction = viewModel::confirmFirstAssignAction,
+            onDismiss = viewModel::dismissFirstAssignDialog
+        )
+    }
+
+    st.pendingDeleteCopy?.let { pending ->
+        ConfirmDeleteCopyDialog(
+            fileName = pending.file.name,
+            playlistName = pending.playlist.name,
+            onKeepCopy = { viewModel.confirmUnassignDeleteCopy(deleteCopy = false) },
+            onDeleteCopy = { viewModel.confirmUnassignDeleteCopy(deleteCopy = true) },
+            onDismiss = viewModel::dismissDeleteCopyDialog
         )
     }
 
@@ -316,196 +737,22 @@ private fun SwipeDeckRootApp(
             onCreate = viewModel::createTextNote
         )
     }
-}
 
-@Composable
-private fun SwipeDeckTopBar(
-    unsortedCount: Int,
-    isDarkTheme: Boolean,
-    onQuickImport: () -> Unit,
-    onToggleTheme: () -> Unit
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .statusBarsPadding()
-            .padding(horizontal = 14.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            // Signature studio emblem dot stack
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .background(
-                        Brush.linearGradient(listOf(AccentCyan, AccentViolet, AccentCoral)),
-                        RoundedCornerShape(10.dp)
-                    ),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Style,
-                    contentDescription = null,
-                    tint = Color(0xFF0B0E16),
-                    modifier = Modifier.size(19.dp)
-                )
-            }
-
-            Column {
-                Text(
-                    text = "SwipeDeck",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold,
-                    color = MaterialTheme.colorScheme.onBackground
-                )
-                Text(
-                    text = if (unsortedCount > 0) "$unsortedCount Dateien bereit zum Sortieren" else "Alle Medien sortiert",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            Surface(
-                onClick = onQuickImport,
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                modifier = Modifier.testTag("topbar_import_button")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.UploadFile,
-                        contentDescription = "Dateien importieren",
-                        tint = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.size(17.dp)
-                    )
-                    Text(
-                        text = "Import",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MaterialTheme.colorScheme.onSurface
-                    )
-                }
-            }
-
-            IconButton(
-                onClick = onToggleTheme,
-                modifier = Modifier.testTag("toggle_theme_button")
-            ) {
-                Icon(
-                    imageVector = if (isDarkTheme) Icons.Filled.LightMode else Icons.Filled.DarkMode,
-                    contentDescription = if (isDarkTheme) "Helles Design aktivieren" else "Dunkles Design aktivieren",
-                    tint = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun SwipeDeckBottomBar(
-    activeTab: MainTab,
-    unsortedCount: Int,
-    totalFilesCount: Int,
-    collectionsCount: Int,
-    onSelectTab: (MainTab) -> Unit
-) {
-    NavigationBar(
-        containerColor = MaterialTheme.colorScheme.surface,
-        tonalElevation = 4.dp
-    ) {
-        NavigationBarItem(
-            selected = activeTab == MainTab.SWIPE,
-            onClick = { onSelectTab(MainTab.SWIPE) },
-            icon = {
-                BadgedBox(
-                    badge = {
-                        if (unsortedCount > 0) {
-                            Badge { Text("$unsortedCount") }
-                        }
-                    }
-                ) {
-                    Icon(
-                        imageVector = if (activeTab == MainTab.SWIPE) Icons.Filled.Style else Icons.Outlined.Style,
-                        contentDescription = "Sortier-Deck"
-                    )
-                }
-            },
-            label = { Text("Sortier-Deck") },
-            modifier = Modifier.testTag("nav_tab_swipe")
-        )
-
-        NavigationBarItem(
-            selected = activeTab == MainTab.EXPLORER,
-            onClick = { onSelectTab(MainTab.EXPLORER) },
-            icon = {
-                Icon(
-                    imageVector = if (activeTab == MainTab.EXPLORER) Icons.Filled.FolderCopy else Icons.Outlined.FolderCopy,
-                    contentDescription = "Dateiexplorer"
-                )
-            },
-            label = { Text("Explorer ($totalFilesCount)") },
-            modifier = Modifier.testTag("nav_tab_explorer")
-        )
-
-        NavigationBarItem(
-            selected = activeTab == MainTab.COLLECTIONS,
-            onClick = { onSelectTab(MainTab.COLLECTIONS) },
-            icon = {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Filled.LibraryBooks,
-                    contentDescription = "Ordner & Listen"
-                )
-            },
-            label = { Text("Ordner ($collectionsCount)") },
-            modifier = Modifier.testTag("nav_tab_collections")
-        )
-    }
-}
-
-@Composable
-private fun SwipeDeckNavRail(
-    activeTab: MainTab,
-    unsortedCount: Int,
-    onSelectTab: (MainTab) -> Unit
-) {
-    NavigationRail(
-        containerColor = MaterialTheme.colorScheme.surface
-    ) {
-        NavigationRailItem(
-            selected = activeTab == MainTab.SWIPE,
-            onClick = { onSelectTab(MainTab.SWIPE) },
-            icon = {
-                BadgedBox(
-                    badge = { if (unsortedCount > 0) Badge { Text("$unsortedCount") } }
-                ) {
-                    Icon(Icons.Filled.Style, contentDescription = "Sortier-Deck")
-                }
-            },
-            label = { Text("Deck") }
-        )
-        NavigationRailItem(
-            selected = activeTab == MainTab.EXPLORER,
-            onClick = { onSelectTab(MainTab.EXPLORER) },
-            icon = { Icon(Icons.Filled.FolderCopy, contentDescription = "Dateiexplorer") },
-            label = { Text("Explorer") }
-        )
-        NavigationRailItem(
-            selected = activeTab == MainTab.COLLECTIONS,
-            onClick = { onSelectTab(MainTab.COLLECTIONS) },
-            icon = { Icon(Icons.AutoMirrored.Filled.LibraryBooks, contentDescription = "Ordner & Listen") },
-            label = { Text("Ordner") }
+    state.previewFile?.let { file ->
+        FilePreviewDialog(
+            file = file,
+            allCollections = state.collections,
+            assignedCollections = state.membershipsByFileId[file.id].orEmpty(),
+            audioState = state.audioState,
+            onDismiss = { viewModel.openPreview(null) },
+            onToggleAudio = { viewModel.toggleAudioPlayback(file) },
+            onSeekAudio = { pos -> viewModel.seekAudio(file.id, pos) },
+            onAssignToCollection = { col -> viewModel.assignFilesToFloatingCollection(listOf(file.id), col) },
+            onRemoveFromCollection = { colId -> viewModel.removeFileFromCollection(colId, file.id) },
+            onToggleStar = { viewModel.toggleStar(file) },
+            onSaveText = { updated -> viewModel.saveTextDocument(file, updated) },
+            onRenameFile = { newName -> viewModel.renameFile(file, newName) },
+            onDeleteFile = { viewModel.deleteFile(file) }
         )
     }
 }

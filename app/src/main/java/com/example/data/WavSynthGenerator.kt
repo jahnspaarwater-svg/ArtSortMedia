@@ -9,8 +9,8 @@ import kotlin.math.exp
 import kotlin.math.sin
 
 /**
- * Generates genuine playable 16-bit PCM WAV files locally so the user can test
- * real Audio playback, waveform animation, and scrubbing right out of the box.
+ * Generates genuine playable 16-bit PCM WAV files locally and supports real
+ * non-destructive PCM WAV trimming for the built-in Music Editor.
  */
 object WavSynthGenerator {
 
@@ -45,7 +45,7 @@ object WavSynthGenerator {
             buffer.putShort(pcmVal)
         }
 
-        writeWavFile(targetFile, pcmData)
+        writeWavFile(targetFile, pcmData, SAMPLE_RATE, 1, 16)
         return (durationSeconds * 1000).toLong()
     }
 
@@ -76,26 +76,65 @@ object WavSynthGenerator {
             buffer.putShort(pcmVal)
         }
 
-        writeWavFile(targetFile, pcmData)
+        writeWavFile(targetFile, pcmData, SAMPLE_RATE, 1, 16)
         return (totalDuration * 1000).toLong()
     }
 
-    private fun writeWavFile(file: File, pcmData: ByteArray) {
+    /**
+     * Slices a standard PCM WAV file cleanly between [startMs] and [endMs] into [dest].
+     * Returns the trimmed duration in milliseconds.
+     */
+    fun trimWavFile(src: File, dest: File, startMs: Long, endMs: Long): Long {
+        val bytes = src.readBytes()
+        if (bytes.size <= 44 || String(bytes, 0, 4) != "RIFF") {
+            src.copyTo(dest, overwrite = true)
+            return (endMs - startMs).coerceAtLeast(500L)
+        }
+        val hdr = ByteBuffer.wrap(bytes, 0, 44).order(ByteOrder.LITTLE_ENDIAN)
+        val channels = hdr.getShort(22).toInt().coerceAtLeast(1)
+        val sampleRate = hdr.getInt(24).coerceAtLeast(8000)
+        val bitsPerSample = hdr.getShort(34).toInt().coerceAtLeast(8)
+        val blockAlign = (channels * (bitsPerSample / 8)).coerceAtLeast(2)
+        val byteRate = sampleRate * blockAlign
+
+        val dataOffset = 44
+        val dataLen = (bytes.size - dataOffset).coerceAtLeast(0)
+        val startByte = ((startMs * byteRate) / 1000L).toInt().let { it - (it % blockAlign) }.coerceIn(0, dataLen)
+        val endByte = ((endMs * byteRate) / 1000L).toInt().let { it - (it % blockAlign) }.coerceIn(startByte, dataLen)
+
+        val slice = if (endByte > startByte) {
+            bytes.copyOfRange(dataOffset + startByte, dataOffset + endByte)
+        } else {
+            bytes.copyOfRange(dataOffset, bytes.size)
+        }
+
+        writeWavFile(dest, slice, sampleRate, channels, bitsPerSample)
+        return ((slice.size.toLong() * 1000L) / byteRate.coerceAtLeast(1)).coerceAtLeast(250L)
+    }
+
+    private fun writeWavFile(
+        file: File,
+        pcmData: ByteArray,
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int
+    ) {
         file.parentFile?.mkdirs()
         val dataSize = pcmData.size
-        val byteRate = SAMPLE_RATE * 2
+        val blockAlign = channels * (bitsPerSample / 8)
+        val byteRate = sampleRate * blockAlign
         val header = ByteBuffer.allocate(44).order(ByteOrder.LITTLE_ENDIAN).apply {
             put("RIFF".toByteArray())
             putInt(36 + dataSize)
             put("WAVE".toByteArray())
             put("fmt ".toByteArray())
-            putInt(16) // PCM chunk size
-            putShort(1) // PCM format
-            putShort(1) // Mono
-            putInt(SAMPLE_RATE)
+            putInt(16)
+            putShort(1)
+            putShort(channels.toShort())
+            putInt(sampleRate)
             putInt(byteRate)
-            putShort(2) // Block align
-            putShort(16) // Bits per sample
+            putShort(blockAlign.toShort())
+            putShort(bitsPerSample.toShort())
             put("data".toByteArray())
             putInt(dataSize)
         }

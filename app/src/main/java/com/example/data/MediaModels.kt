@@ -18,6 +18,20 @@ enum class CollectionKind(val label: String) {
     PLAYLIST("Playlist")
 }
 
+/**
+ * Per-playlist assignment mode (Z1 / Decision #9):
+ * - UNSET: prompts user on first assignment ("Welche Ablage-Art für diese Playlist?")
+ * - COPY: copies real file into the playlist's folder on disk
+ * - M3U: writes entry into <Playlistname>.m3u inside the playlist's folder
+ * - REFERENCE: app-internal Room DB reference only (zero extra storage)
+ */
+enum class AssignmentAction(val label: String, val shortLabel: String) {
+    UNSET("Beim 1. Mal fragen", "Fragen"),
+    COPY("Kopie in Ordner", "Kopie"),
+    M3U("Merkliste (.m3u)", ".m3u"),
+    REFERENCE("Nur Verknüpfung", "Link")
+}
+
 enum class SwipeDirection(val label: String) {
     RIGHT("Rechts"),
     LEFT("Links"),
@@ -67,7 +81,12 @@ data class MediaCollectionEntity(
     val kind: CollectionKind,
     val colorHex: Long,
     val iconKey: String,
+    val folderPath: String = "",
+    val assignmentAction: AssignmentAction = AssignmentAction.UNSET,
+    val isFavorites: Boolean = false,
     val isPinnedFloating: Boolean = true,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f,
     val sortOrder: Int = 0,
     val createdAt: Long = System.currentTimeMillis()
 )
@@ -113,7 +132,7 @@ data class SwipeHistoryEntity(
 data class SwipeBindingEntity(
     @PrimaryKey val direction: SwipeDirection,
     val collectionId: Long?,
-    val builtInAction: String // "COLLECTION", "ARCHIVE", "REQUEUE", "STAR"
+    val builtInAction: String
 )
 
 data class CollectionWithCount(
@@ -133,6 +152,12 @@ class SwipeDeckConverters {
 
     @TypeConverter
     fun toCollectionKind(value: String): CollectionKind = CollectionKind.valueOf(value)
+
+    @TypeConverter
+    fun fromAssignmentAction(value: AssignmentAction): String = value.name
+
+    @TypeConverter
+    fun toAssignmentAction(value: String): AssignmentAction = AssignmentAction.valueOf(value)
 
     @TypeConverter
     fun fromSwipeDirection(value: SwipeDirection): String = value.name

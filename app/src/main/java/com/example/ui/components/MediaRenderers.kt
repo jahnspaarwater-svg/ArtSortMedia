@@ -135,6 +135,8 @@ fun formatDuration(ms: Long): String {
     return String.format("%d:%02d", min, sec)
 }
 
+fun formatDurationMs(ms: Long): String = formatDuration(ms)
+
 @Composable
 fun MediaTypeBadge(
     type: MediaType,

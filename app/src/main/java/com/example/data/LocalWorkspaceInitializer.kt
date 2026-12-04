@@ -12,27 +12,59 @@ import java.io.FileOutputStream
 
 /**
  * Seeds a real local workspace under filesDir/SwipeDeckWorkspace with genuine
- * image, video-storyboard, WAV audio, and text/markdown files plus curated
- * floating folders and playlists on first launch.
+ * image, video-storyboard, WAV audio, and text/markdown files plus real
+ * Playlist=Folder directories (including un-deletable Favoriten).
  */
 object LocalWorkspaceInitializer {
 
     suspend fun ensureInitialized(context: Context, dao: SwipeDeckDao) = withContext(Dispatchers.IO) {
+        FileOperations.workspaceRoot(context)
+        FileOperations.playlistsRoot(context)
+
         if (dao.countCollections() == 0) {
-            seedDefaultCollectionsAndBindings(dao)
+            seedDefaultCollectionsAndBindings(context, dao)
+        } else {
+            // Ensure Favoriten always exists and at least one floating button is active
+            val cols = dao.getCollectionsSync()
+            if (cols.none { it.isFavorites }) {
+                val favDir = FileOperations.playlistFolderFor(context, "Favoriten")
+                dao.insertCollection(
+                    MediaCollectionEntity(
+                        name = "Favoriten",
+                        kind = CollectionKind.PLAYLIST,
+                        colorHex = 0xFFFF4D6DL,
+                        iconKey = "heart",
+                        folderPath = favDir.absolutePath,
+                        assignmentAction = AssignmentAction.M3U,
+                        isFavorites = true,
+                        isPinnedFloating = true,
+                        sortOrder = 0
+                    )
+                )
+            }
         }
         if (dao.countFiles() == 0) {
             seedLocalWorkspaceFiles(context, dao)
         }
     }
 
-    private suspend fun seedDefaultCollectionsAndBindings(dao: SwipeDeckDao) {
+    private suspend fun seedDefaultCollectionsAndBindings(context: Context, dao: SwipeDeckDao) {
+        val favDir = FileOperations.playlistFolderFor(context, "Favoriten")
+        val projDir = FileOperations.playlistFolderFor(context, "Projekt-Assets")
+        val beatsDir = FileOperations.playlistFolderFor(context, "Beats & Synth")
+        val videoDir = FileOperations.playlistFolderFor(context, "Video-Schnitt")
+        val ideasDir = FileOperations.playlistFolderFor(context, "Ideen & Skripte")
+        val archiveDir = FileOperations.playlistFolderFor(context, "Archiv")
+
         val favId = dao.insertCollection(
             MediaCollectionEntity(
                 name = "Favoriten",
                 kind = CollectionKind.PLAYLIST,
-                colorHex = 0xFFFB7185,
+                colorHex = 0xFFFF4D6DL,
                 iconKey = "heart",
+                folderPath = favDir.absolutePath,
+                assignmentAction = AssignmentAction.M3U,
+                isFavorites = true,
                 isPinnedFloating = true,
                 sortOrder = 0
             )
@@ -41,8 +73,11 @@ object LocalWorkspaceInitializer {
             MediaCollectionEntity(
                 name = "Projekt-Assets",
                 kind = CollectionKind.FOLDER,
-                colorHex = 0xFF22D3EE,
+                colorHex = 0xFF22D3EEL,
                 iconKey = "folder",
+                folderPath = projDir.absolutePath,
+                assignmentAction = AssignmentAction.COPY,
+                isFavorites = false,
                 isPinnedFloating = true,
                 sortOrder = 1
             )
@@ -51,8 +86,11 @@ object LocalWorkspaceInitializer {
             MediaCollectionEntity(
                 name = "Beats & Synth",
                 kind = CollectionKind.PLAYLIST,
-                colorHex = 0xFF34D399,
+                colorHex = 0xFF34D399L,
                 iconKey = "music",
+                folderPath = beatsDir.absolutePath,
+                assignmentAction = AssignmentAction.M3U,
+                isFavorites = false,
                 isPinnedFloating = true,
                 sortOrder = 2
             )
@@ -61,8 +99,11 @@ object LocalWorkspaceInitializer {
             MediaCollectionEntity(
                 name = "Video-Schnitt",
                 kind = CollectionKind.FOLDER,
-                colorHex = 0xFFA78BFA,
+                colorHex = 0xFFA78BFAL,
                 iconKey = "movie",
+                folderPath = videoDir.absolutePath,
+                assignmentAction = AssignmentAction.UNSET, // Prompts on first assign (Z1)
+                isFavorites = false,
                 isPinnedFloating = true,
                 sortOrder = 3
             )
@@ -71,8 +112,11 @@ object LocalWorkspaceInitializer {
             MediaCollectionEntity(
                 name = "Ideen & Skripte",
                 kind = CollectionKind.FOLDER,
-                colorHex = 0xFFFBBF24,
+                colorHex = 0xFFFBBF24L,
                 iconKey = "notes",
+                folderPath = ideasDir.absolutePath,
+                assignmentAction = AssignmentAction.UNSET, // Prompts on first assign (Z1)
+                isFavorites = false,
                 isPinnedFloating = true,
                 sortOrder = 4
             )
@@ -81,9 +125,12 @@ object LocalWorkspaceInitializer {
             MediaCollectionEntity(
                 name = "Archiv",
                 kind = CollectionKind.FOLDER,
-                colorHex = 0xFF94A3B8,
+                colorHex = 0xFF94A3B8L,
                 iconKey = "archive",
-                isPinnedFloating = true,
+                folderPath = archiveDir.absolutePath,
+                assignmentAction = AssignmentAction.COPY,
+                isFavorites = false,
+                isPinnedFloating = false,
                 sortOrder = 5
             )
         )
@@ -95,7 +142,7 @@ object LocalWorkspaceInitializer {
     }
 
     private suspend fun seedLocalWorkspaceFiles(context: Context, dao: SwipeDeckDao) {
-        val root = File(context.filesDir, "SwipeDeckWorkspace").apply { mkdirs() }
+        val root = FileOperations.workspaceRoot(context)
         val imagesDir = File(root, "Bilder").apply { mkdirs() }
         val videosDir = File(root, "Videos").apply { mkdirs() }
         val audioDir = File(root, "Audio").apply { mkdirs() }
@@ -108,6 +155,7 @@ object LocalWorkspaceInitializer {
         val alpineFile = writeDrawableToDisk(context, R.drawable.img_sample_alpine_1796346570641, File(imagesDir, "Alpen_Bergsee_GoldenHour.jpg"))
         val neonFile = writeDrawableToDisk(context, R.drawable.img_sample_neon_city_1796346571908, File(imagesDir, "Tokyo_Neon_Regen.jpg"))
         val archFile = writeDrawableToDisk(context, R.drawable.img_sample_architecture_1796346571606, File(imagesDir, "Beton_Architektur_Licht.jpg"))
+        val cinemaFile = writeDrawableToDisk(context, R.drawable.img_sample_cinema_1796346571767, File(imagesDir, "Desert_Highway_Still.jpg"))
 
         filesToInsert += listOf(
             MediaFileEntity(
@@ -116,7 +164,7 @@ object LocalWorkspaceInitializer {
                 mediaType = MediaType.IMAGE,
                 mimeType = "image/jpeg",
                 sizeBytes = alpineFile.length(),
-                folderPath = "Workspace/Bilder",
+                folderPath = imagesDir.absolutePath,
                 textPreview = "Spiegelglatter Alpensee im Abendlicht · 4:3 RAW-Export",
                 addedAt = now - 1000L
             ),
@@ -126,7 +174,7 @@ object LocalWorkspaceInitializer {
                 mediaType = MediaType.IMAGE,
                 mimeType = "image/jpeg",
                 sizeBytes = neonFile.length(),
-                folderPath = "Workspace/Bilder",
+                folderPath = imagesDir.absolutePath,
                 textPreview = "Nachtfotografie Shinjuku · Neon-Reflexionen auf nassem Asphalt",
                 addedAt = now - 2000L
             ),
@@ -136,28 +184,38 @@ object LocalWorkspaceInitializer {
                 mediaType = MediaType.IMAGE,
                 mimeType = "image/jpeg",
                 sizeBytes = archFile.length(),
-                folderPath = "Workspace/Bilder",
+                folderPath = imagesDir.absolutePath,
                 textPreview = "Sichtbeton-Innenhof · Diagonaler Nachmittagsschatten",
                 addedAt = now - 3000L
+            ),
+            MediaFileEntity(
+                uriString = Uri.fromFile(cinemaFile).toString(),
+                name = cinemaFile.name,
+                mediaType = MediaType.IMAGE,
+                mimeType = "image/jpeg",
+                sizeBytes = cinemaFile.length(),
+                folderPath = imagesDir.absolutePath,
+                textPreview = "Wüstenhighway Dämmerung · Anamorphic Frame Grab",
+                addedAt = now - 4000L
             )
         )
 
         // 2. Real synthesized WAV Audio files written to disk
         val synthFile = File(audioDir, "Midnight_Synth_Pad.wav")
         val synthDur = WavSynthGenerator.writeAmbientChordWav(
-            synthFile, doubleArrayOf(220.0, 277.18, 329.63, 415.30), 6.0, pulseHz = 1.2
+            synthFile, doubleArrayOf(220.0, 277.18, 329.63, 415.30), 8.0, pulseHz = 1.2
         )
         val arpFile = File(audioDir, "LoFi_Studio_Arpeggio.wav")
         val arpDur = WavSynthGenerator.writeArpeggioWav(
-            arpFile, doubleArrayOf(261.63, 329.63, 392.0, 493.88, 523.25, 392.0), 0.24, repeats = 4
+            arpFile, doubleArrayOf(261.63, 329.63, 392.0, 493.88, 523.25, 392.0), 0.24, repeats = 6
         )
         val droneFile = File(audioDir, "Deep_Focus_Atmosphere.wav")
         val droneDur = WavSynthGenerator.writeAmbientChordWav(
-            droneFile, doubleArrayOf(174.61, 220.0, 261.63, 349.23), 6.5, pulseHz = 0.7
+            droneFile, doubleArrayOf(174.61, 220.0, 261.63, 349.23), 8.5, pulseHz = 0.7
         )
         val chimeFile = File(audioDir, "Kalimba_Chime_Loop.wav")
         val chimeDur = WavSynthGenerator.writeArpeggioWav(
-            chimeFile, doubleArrayOf(392.0, 440.0, 523.25, 659.25, 587.33, 523.25), 0.22, repeats = 4
+            chimeFile, doubleArrayOf(392.0, 440.0, 523.25, 659.25, 587.33, 523.25), 0.22, repeats = 6
         )
 
         filesToInsert += listOf(
@@ -168,8 +226,9 @@ object LocalWorkspaceInitializer {
                 mimeType = "audio/wav",
                 sizeBytes = synthFile.length(),
                 durationMs = synthDur,
-                folderPath = "Workspace/Audio",
+                folderPath = audioDir.absolutePath,
                 textPreview = "A-Major-7 Analog Pad · 22kHz PCM Stereo-Mix",
+                previewUriString = Uri.fromFile(neonFile).toString(),
                 addedAt = now - 1500L
             ),
             MediaFileEntity(
@@ -179,8 +238,9 @@ object LocalWorkspaceInitializer {
                 mimeType = "audio/wav",
                 sizeBytes = arpFile.length(),
                 durationMs = arpDur,
-                folderPath = "Workspace/Audio",
+                folderPath = audioDir.absolutePath,
                 textPreview = "125 BPM C-Maj7 Sequencer-Loop · Rohaufnahme",
+                previewUriString = Uri.fromFile(archFile).toString(),
                 addedAt = now - 2500L
             ),
             MediaFileEntity(
@@ -190,8 +250,9 @@ object LocalWorkspaceInitializer {
                 mimeType = "audio/wav",
                 sizeBytes = droneFile.length(),
                 durationMs = droneDur,
-                folderPath = "Workspace/Audio",
+                folderPath = audioDir.absolutePath,
                 textPreview = "F-Major Ambient Drone · Hintergrund-Layer für Video",
+                previewUriString = Uri.fromFile(alpineFile).toString(),
                 addedAt = now - 3500L
             ),
             MediaFileEntity(
@@ -201,14 +262,14 @@ object LocalWorkspaceInitializer {
                 mimeType = "audio/wav",
                 sizeBytes = chimeFile.length(),
                 durationMs = chimeDur,
-                folderPath = "Workspace/Audio",
+                folderPath = audioDir.absolutePath,
                 textPreview = "Akustische Glocken-Melodie · Intro-Jingle Entwurf",
+                previewUriString = Uri.fromFile(cinemaFile).toString(),
                 addedAt = now - 4500L
             )
         )
 
         // 3. Video preview clips backed by real local storyboard frames + companion audio
-        val cinemaPoster = writeDrawableToDisk(context, R.drawable.img_sample_cinema_1796346571767, File(videosDir, "Desert_Highway_4K_Preview.jpg"))
         val clip1File = File(videosDir, "Desert_Highway_Twilight.clip").apply {
             writeText("SWIPEDECK_CLIP|duration=14000|fps=24|res=3840x2160|title=Desert Highway Twilight")
         }
@@ -227,9 +288,9 @@ object LocalWorkspaceInitializer {
                 mimeType = "video/mp4",
                 sizeBytes = 18_420_000L,
                 durationMs = 14_000L,
-                folderPath = "Workspace/Videos",
+                folderPath = videosDir.absolutePath,
                 textPreview = "4K Anamorphic · 24fps · Dämmerungsfahrt mit Lichtspuren",
-                previewUriString = Uri.fromFile(cinemaPoster).toString(),
+                previewUriString = Uri.fromFile(cinemaFile).toString(),
                 companionAudioUri = Uri.fromFile(synthFile).toString(),
                 addedAt = now - 1200L
             ),
@@ -240,7 +301,7 @@ object LocalWorkspaceInitializer {
                 mimeType = "video/mp4",
                 sizeBytes = 12_150_000L,
                 durationMs = 11_000L,
-                folderPath = "Workspace/Videos",
+                folderPath = videosDir.absolutePath,
                 textPreview = "1080p 60fps · B-Roll Stadtlichter & Reflexionen",
                 previewUriString = Uri.fromFile(neonFile).toString(),
                 companionAudioUri = Uri.fromFile(arpFile).toString(),
@@ -253,7 +314,7 @@ object LocalWorkspaceInitializer {
                 mimeType = "video/mp4",
                 sizeBytes = 24_800_000L,
                 durationMs = 16_000L,
-                folderPath = "Workspace/Videos",
+                folderPath = videosDir.absolutePath,
                 textPreview = "4K 30fps · Luftaufnahme Bergsee & Gipfelkette",
                 previewUriString = Uri.fromFile(alpineFile).toString(),
                 companionAudioUri = Uri.fromFile(droneFile).toString(),
@@ -263,27 +324,27 @@ object LocalWorkspaceInitializer {
 
         // 4. Real local Text & Markdown documents written to disk
         val textSamples = listOf(
-            "Projekt_Roadmap_2026.md" to """
-                # Release-Plan Q4 · Multimedia-Studio
-                
-                ## Prioritäten dieser Woche
-                - Rohmaterial aus Kamera & Recorder sichten
-                - Beste B-Roll Clips in den Ordner "Video-Schnitt" ziehen
-                - Synth-Loops mit der Audio-Playlist synchronisieren
-                - Farbkorrektur-Referenzen (Alpen & Beton) abgleichen
-                
-                ## Nächster Meilenstein
-                Finaler Rohschnitt bis Freitag 18:00 Uhr inkl. Sound-Design und Untertitel.
-            """.trimIndent(),
             "Drehbuch_Szene_04.txt" to """
                 SZENE 04 — NACHT / AUSSEN — WÜSTENHIGHWAY
                 
                 Die Kamera gleitet tief über den warmen Asphalt. In der Ferne ziehen rote Rücklichter lange Streifen durch die violette Dämmerung.
                 
                 OFF-STIMME (ruhig, nah):
-                "Manche Momente passen nicht in einen einzigen Ordner — sie brauchen erst einen Schnitt, bevor sie eine Geschichte werden."
+                „Manche Momente passen nicht in einen einzigen Ordner — sie brauchen erst einen Schnitt, bevor sie eine Geschichte werden.“
                 
-                SCHNITT AUF: Nahaufnahme der Regenreflexionen in der Stadt.
+                SCHNITT AUF: Nahaufnahme der Regenreflexionen in der Stadt, während der Synth-Pad im Hintergrund weiterläuft.
+            """.trimIndent(),
+            "Projekt_Roadmap_2026.md" to """
+                # Chaos ordnen, Geschichten erfinden
+                
+                ## Arbeitsablauf heute
+                - Rohmaterial aus Kamera & Recorder sichten
+                - Musik unten durchlaufen lassen, Bilder & Clips parallel prüfen
+                - Vom rechten/linken Rand wischen -> Text-Overlay transparent über das Bild legen
+                - Favoriten (Herz) und Projekt-Ordner direkt über die Floating-Icons zuordnen
+                
+                ## Nächster Meilenstein
+                Finaler Rohschnitt bis Freitag 18:00 Uhr inkl. Sound-Design und Untertitel.
             """.trimIndent(),
             "Sounddesign_Notizen.md" to """
                 # Audio-Mix & Mastering Checkliste
@@ -315,7 +376,7 @@ object LocalWorkspaceInitializer {
                 mediaType = MediaType.TEXT,
                 mimeType = if (fileName.endsWith(".md")) "text/markdown" else "text/plain",
                 sizeBytes = docFile.length(),
-                folderPath = "Workspace/Texte",
+                folderPath = textDir.absolutePath,
                 textPreview = body,
                 addedAt = now - (1800L + index * 1000L)
             )
