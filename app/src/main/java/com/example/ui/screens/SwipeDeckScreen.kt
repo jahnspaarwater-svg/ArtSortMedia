@@ -135,6 +135,19 @@ fun SwipeDeckScreen(
         state.collections.associate { it.collection.id to it.collection }
     }
 
+    // Smart Pre-Decoding: pre-decode upcoming swipe cards (+1, +2) silently on Dispatchers.IO
+    val deckContext = androidx.compose.ui.platform.LocalContext.current
+    androidx.compose.runtime.LaunchedEffect(state.focusDeckQueue.firstOrNull()?.id, state.unsortedFiles.firstOrNull()?.id) {
+        val queue = if (state.focusDeckQueue.isNotEmpty()) state.focusDeckQueue else state.unsortedFiles
+        if (queue.isNotEmpty()) {
+            com.example.media.SwipeDeckPreDecoder.preloadNeighbors(
+                context = deckContext,
+                items = queue,
+                currentIndex = 0
+            )
+        }
+    }
+
     fun findHoveredCollection(rootPoint: Offset): Long? {
         // Generous 28px magnetic hit halo around each floating target pill
         return targetBounds.entries.firstOrNull { (_, rect) ->

@@ -37,9 +37,12 @@ import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.HomeRepairService
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Language
 import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.OpenWith
+import androidx.compose.material.icons.filled.RestaurantMenu
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.Icon
@@ -74,6 +77,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import com.example.data.AppSettings
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DriveFileMove
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import com.example.data.AssignmentAction
 import com.example.data.CollectionWithCount
 import com.example.data.MediaCollectionEntity
 import com.example.data.MediaType
@@ -97,9 +108,10 @@ fun FloatingPlaylistBar(
     settings: AppSettings,
     onPlaylistTap: (MediaCollectionEntity) -> Unit,
     onAddFloatingButton: () -> Unit,
-    onHoldForSettings: () -> Unit,
+    onHoldForSettings: (MediaCollectionEntity) -> Unit,
     onOffsetSaved: (playlistId: Long, x: Float, y: Float) -> Unit,
     onUserInteraction: () -> Unit = {},
+    dragController: MediaDragToFloatingController? = null,
     modifier: Modifier = Modifier
 ) {
     val visiblePlaylists = remember(playlists) {
@@ -107,12 +119,50 @@ fun FloatingPlaylistBar(
     }
     val accent = MaterialTheme.colorScheme.primary
     val addBtnSize = (settings.iconSizeDp * 0.78f).coerceIn(36f, 52f).dp
+    val isDragTargetMode = dragController?.isStageDropHighlightActive == true
 
     Column(
         modifier = modifier.padding(end = 10.dp),
         horizontalAlignment = Alignment.End,
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // Compact 1-tap Kopie <-> Verschieben Drag Mode Toggle Pill
+        if (dragController != null) {
+            val isMoveDefault = dragController.defaultMoveMode
+            val pillAccent = if (isMoveDefault) Color(0xFFF59E0B) else accent
+            Surface(
+                onClick = {
+                    onUserInteraction()
+                    dragController.defaultMoveMode = !dragController.defaultMoveMode
+                },
+                shape = RoundedCornerShape(14.dp),
+                color = Color(0xFF0E1422).copy(alpha = 0.92f),
+                border = BorderStroke(1.2.dp, pillAccent.copy(alpha = 0.78f)),
+                shadowElevation = 6.dp,
+                modifier = Modifier.testTag("floating_drag_mode_toggle_pill")
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(
+                        imageVector = if (isMoveDefault) Icons.Filled.DriveFileMove else Icons.Filled.ContentCopy,
+                        contentDescription = if (isMoveDefault) "Drag-Modus: Verschieben" else "Drag-Modus: Kopie-Overlay",
+                        tint = pillAccent,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = if (isMoveDefault) "Versch." else "Kopie",
+                        style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                        fontWeight = FontWeight.Bold,
+                        color = Color.White,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
         visiblePlaylists.forEach { item ->
             val col = item.collection
             val isActive = col.id in activeMediumCollectionIds
@@ -122,11 +172,12 @@ fun FloatingPlaylistBar(
                 isActive = isActive,
                 selectedCount = selectedCount,
                 settings = settings,
+                dragController = dragController,
                 onTap = {
                     onUserInteraction()
                     onPlaylistTap(col)
                 },
-                onHoldSettings = onHoldForSettings,
+                onHoldSettings = { onHoldForSettings(col) },
                 onDragCommitted = { x, y ->
                     onUserInteraction()
                     onOffsetSaved(col.id, x, y)
@@ -135,34 +186,33 @@ fun FloatingPlaylistBar(
             )
         }
 
-        // Quick "+" Floating Button Creator right on the stack!
-        Surface(
-            onClick = {
-                onUserInteraction()
-                onAddFloatingButton()
-            },
-            shape = CircleShape,
-            color = Color(0xFF141A29).copy(alpha = 0.88f),
-            shadowElevation = 6.dp,
-            modifier = Modifier
-                .size(addBtnSize)
-                .border(1.4.dp, accent.copy(alpha = 0.65f), CircleShape)
-                .testTag("floating_stack_add_btn")
-        ) {
-            Box(contentAlignment = Alignment.Center) {
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = "Neuen Floating-Button erstellen",
-                    tint = accent,
-                    modifier = Modifier.size(22.dp)
-                )
+        // Quick "+" Floating Button Creator right on the stack (hidden during active drop targeting)
+        if (!isDragTargetMode) {
+            Surface(
+                onClick = {
+                    onUserInteraction()
+                    onAddFloatingButton()
+                },
+                shape = CircleShape,
+                color = Color(0xFF141A29).copy(alpha = 0.88f),
+                shadowElevation = 6.dp,
+                modifier = Modifier
+                    .size(addBtnSize)
+                    .border(1.4.dp, accent.copy(alpha = 0.65f), CircleShape)
+                    .testTag("floating_stack_add_btn")
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = "Neuen Floating-Button erstellen",
+                        tint = accent,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
             }
         }
     }
 }
-
-private fun snapOffset(value: Float, step: Float = 24f): Float =
-    (value / step).roundToInt() * step
 
 @Composable
 private fun FloatingPlaylistIcon(
@@ -171,32 +221,50 @@ private fun FloatingPlaylistIcon(
     isActive: Boolean,
     selectedCount: Int,
     settings: AppSettings,
+    dragController: MediaDragToFloatingController?,
     onTap: () -> Unit,
     onHoldSettings: () -> Unit,
     onDragCommitted: (Float, Float) -> Unit,
     onInteraction: () -> Unit
 ) {
-    val scope = rememberCoroutineScope()
-    val haptic = LocalHapticFeedback.current
-
-    // Prevent stale closures (Bug M9 fix!)
-    val latestOnTap by rememberUpdatedState(onTap)
-    val latestOnHold by rememberUpdatedState(onHoldSettings)
-    val latestOnDragEnd by rememberUpdatedState(onDragCommitted)
-    val latestOnInteraction by rememberUpdatedState(onInteraction)
-    val latestLocked by rememberUpdatedState(settings.floatingButtonsLocked)
-    val latestSnap by rememberUpdatedState(settings.floatingSnapToGrid)
-    val latestHaptic by rememberUpdatedState(settings.hapticFeedbackEnabled)
-
     var offsetX by remember(collection.id, collection.offsetX) { mutableFloatStateOf(collection.offsetX) }
     var offsetY by remember(collection.id, collection.offsetY) { mutableFloatStateOf(collection.offsetY) }
     var isDragging by remember { mutableStateOf(false) }
 
+    val isDropTargetMode = dragController?.isStageDropHighlightActive == true
+    val isHoveredDropTarget = dragController?.hoveredCollectionId == collection.id && isDropTargetMode
+    val isMoveTarget = dragController?.activeTransferMode == MediaDragTransferMode.MOVE_DIRECT ||
+        collection.assignmentAction == AssignmentAction.MOVE
+
+    var dropLandedPulse by remember { mutableStateOf(false) }
+    val dropNonce = dragController?.dropSuccessNonce ?: 0L
+    val lastDroppedId = dragController?.lastDroppedCollectionId
+    LaunchedEffect(dropNonce, lastDroppedId) {
+        if (dropNonce > 0L && lastDroppedId == collection.id) {
+            dropLandedPulse = true
+            delay(280L)
+            dropLandedPulse = false
+        }
+    }
+
+    DisposableEffect(collection.id, dragController) {
+        onDispose {
+            dragController?.unregisterTarget(collection.id)
+        }
+    }
+
     val color = remember(collection.colorHex) { Color(collection.colorHex) }
     val sizeDp = settings.iconSizeDp.coerceIn(42, 72).dp
+    val targetScale = when {
+        dropLandedPulse -> 1.34f
+        isHoveredDropTarget -> 1.28f
+        isDragging -> 1.12f
+        isDropTargetMode -> 1.06f
+        else -> 1.0f
+    }
     val dragScale by animateFloatAsState(
-        targetValue = if (isDragging) 1.12f else 1.0f,
-        animationSpec = spring(dampingRatio = 0.7f, stiffness = 420f),
+        targetValue = targetScale,
+        animationSpec = spring(dampingRatio = 0.62f, stiffness = 420f),
         label = "drag_scale_${collection.id}"
     )
 
@@ -214,109 +282,62 @@ private fun FloatingPlaylistIcon(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .zIndex(if (isDragging) 20f else 0f)
+            .zIndex(if (isDragging || isHoveredDropTarget || dropLandedPulse) 25f else 0f)
             .offset { IntOffset(offsetX.roundToInt(), offsetY.roundToInt()) }
-            .pointerInput(collection.id) {
-                awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
-                    latestOnInteraction()
-                    var moved = false
-                    var holdFired = false
-                    var totalDist = 0f
-
-                    val holdJob = scope.launch {
-                        delay(1800L)
-                        if (!moved) {
-                            holdFired = true
-                            if (latestHaptic) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            latestOnHold()
-                        }
-                    }
-
-                    while (true) {
-                        val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) break
-                        val ch = ev.changes.firstOrNull() ?: continue
-                        val d = ch.position - ch.previousPosition
-                        totalDist += hypot(d.x, d.y)
-                        if (!latestLocked && totalDist > 16f) {
-                            if (!moved) {
-                                moved = true
-                                isDragging = true
-                                holdJob.cancel()
-                                if (latestHaptic) haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            }
-                            latestOnInteraction()
-                            offsetX = (offsetX + d.x).coerceIn(-680f, 40f)
-                            offsetY = (offsetY + d.y).coerceIn(-560f, 560f)
-                            ch.consume()
-                        }
-                    }
-
-                    holdJob.cancel()
-                    isDragging = false
-                    if (moved) {
-                        if (latestSnap) {
-                            offsetX = snapOffset(offsetX)
-                            offsetY = snapOffset(offsetY)
-                        }
-                        latestOnDragEnd(offsetX, offsetY)
-                    } else if (!holdFired) {
-                        if (latestHaptic) haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                        latestOnTap()
-                    }
-                }
+            .onGloballyPositioned { coords ->
+                dragController?.registerTarget(collection, coords.boundsInRoot())
             }
+            .universalFloatingGestures(
+                gestureKey = collection.id,
+                locked = settings.floatingButtonsLocked,
+                hapticEnabled = settings.hapticFeedbackEnabled,
+                holdDurationMs = 650L,
+                onInteraction = onInteraction,
+                onDragStart = { isDragging = true },
+                onDragDelta = { dx, dy ->
+                    offsetX = (offsetX + dx).coerceIn(-680f, 40f)
+                    offsetY = (offsetY + dy).coerceIn(-560f, 560f)
+                },
+                onDragEnd = {
+                    isDragging = false
+                    if (settings.floatingSnapToGrid) {
+                        offsetX = snapFloatingOffset(offsetX)
+                        offsetY = snapFloatingOffset(offsetY)
+                    }
+                    onDragCommitted(offsetX, offsetY)
+                },
+                onTap = onTap,
+                onHold = onHoldSettings
+            )
             .testTag("floating_playlist_${collection.id}")
     ) {
-        // Live Drag Name Badge (always shown while dragging when enabled, even if permanent labels are OFF!)
-        AnimatedVisibility(
-            visible = isDragging && settings.showDragNameBadge,
-            enter = fadeIn() + scaleIn(initialScale = 0.85f),
-            exit = fadeOut() + scaleOut(targetScale = 0.85f)
-        ) {
-            Surface(
-                shape = RoundedCornerShape(10.dp),
-                color = Color(0xFF0E1320).copy(alpha = 0.96f),
-                shadowElevation = 10.dp,
-                modifier = Modifier
-                    .padding(bottom = 5.dp)
-                    .border(1.2.dp, color.copy(alpha = 0.85f), RoundedCornerShape(10.dp))
-                    .testTag("floating_drag_badge_${collection.id}")
-            ) {
-                Row(
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.OpenWith,
-                        contentDescription = null,
-                        tint = color,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = collection.name,
-                        style = MaterialTheme.typography.labelMedium,
-                        fontWeight = FontWeight.Bold,
-                        color = Color.White,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-            }
-        }
+        UniversalFloatingDragBadge(
+            visible = (isDragging && settings.showDragNameBadge) || isHoveredDropTarget,
+            label = if (isHoveredDropTarget) {
+                if (isMoveTarget) "↓ ${collection.name} (Versch.)" else "↓ ${collection.name}"
+            } else {
+                collection.name
+            },
+            accentColor = color,
+            badgeTestTag = "floating_drag_badge_${collection.id}"
+        )
 
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier.scale(dragScale)
         ) {
-            // Pulsing Aura Ring when active medium belongs to this playlist (or while dragging!)
-            if ((isActive && settings.auraEnabled) || isDragging) {
-                val auraAlpha = if (isDragging) 0.72f else (settings.auraIntensity * pulse).coerceIn(0.15f, 0.92f)
+            // Pulsing Aura Ring when active, dragging, drop-targeted, or just received a drop!
+            if ((isActive && settings.auraEnabled) || isDragging || isDropTargetMode || dropLandedPulse) {
+                val auraAlpha = when {
+                    dropLandedPulse -> 0.95f
+                    isHoveredDropTarget -> 0.90f
+                    isDragging -> 0.72f
+                    isDropTargetMode -> (0.48f * pulse).coerceIn(0.22f, 0.65f)
+                    else -> (settings.auraIntensity * pulse).coerceIn(0.15f, 0.92f)
+                }
                 Box(
                     modifier = Modifier
-                        .size(sizeDp + 16.dp)
+                        .size(sizeDp + if (isHoveredDropTarget || dropLandedPulse) 24.dp else 16.dp)
                         .clip(CircleShape)
                         .background(
                             Brush.radialGradient(
@@ -327,6 +348,13 @@ private fun FloatingPlaylistIcon(
                                 )
                             )
                         )
+                        .then(
+                            if (isHoveredDropTarget || dropLandedPulse) {
+                                Modifier.border(2.2.dp, color.copy(alpha = 0.95f), CircleShape)
+                            } else if (isDropTargetMode) {
+                                Modifier.border(1.2.dp, color.copy(alpha = 0.55f * pulse), CircleShape)
+                            } else Modifier
+                        )
                 )
             }
 
@@ -335,10 +363,10 @@ private fun FloatingPlaylistIcon(
                 iconKey = collection.iconKey,
                 kind = collection.kind,
                 accentColor = color,
-                isActive = isActive || isDragging,
+                isActive = isActive || isDragging || isHoveredDropTarget || dropLandedPulse,
                 size = sizeDp,
                 contentDescription = collection.name,
-                modifier = Modifier.shadow(if (isDragging) 14.dp else 8.dp, CircleShape)
+                modifier = Modifier.shadow(if (isDragging || isHoveredDropTarget) 14.dp else 8.dp, CircleShape)
             )
 
             // Counter / Batch badge
@@ -360,7 +388,7 @@ private fun FloatingPlaylistIcon(
             }
         }
 
-        if (settings.iconShowLabel && !isDragging) {
+        if ((settings.iconShowLabel || isDropTargetMode) && !isDragging && !isHoveredDropTarget) {
             Surface(
                 shape = RoundedCornerShape(8.dp),
                 color = Color.Black.copy(alpha = 0.65f),
@@ -380,8 +408,9 @@ private fun FloatingPlaylistIcon(
 }
 
 /**
- * Compact colored playlist dots / heart markers shown inside every list row
- * (TrackList, ImageList, VideoList, TextList) so playlist assignments are always visible!
+ * Compact mini-icon badges shown inside every list row (TrackList, ImageList, VideoList, TextList)
+ * rendering the actual assigned Floating Button icon (vector icon, custom photo thumbnail, or emoji)
+ * with its collection accent color!
  */
 @Composable
 fun PlaylistMarkersRow(
@@ -395,29 +424,29 @@ fun PlaylistMarkersRow(
         horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
         collections.take(5).forEach { col ->
-            val tint = Color(col.colorHex)
-            if (col.isFavorites) {
-                Icon(
-                    imageVector = Icons.Default.Favorite,
-                    contentDescription = col.name,
-                    tint = tint,
-                    modifier = Modifier.size(13.dp)
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(8.dp)
-                        .clip(CircleShape)
-                        .background(tint)
-                )
-            }
+            CollectionBadgeAvatar(
+                iconKey = col.iconKey,
+                kind = col.kind,
+                accentColor = Color(col.colorHex),
+                isActive = false,
+                size = 20.dp,
+                contentDescription = col.name
+            )
         }
         if (collections.size > 5) {
-            Text(
-                text = "+${collections.size - 5}",
-                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Surface(
+                shape = RoundedCornerShape(99.dp),
+                color = Color(0xFF1B2336),
+                border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.16f))
+            ) {
+                Text(
+                    text = "+${collections.size - 5}",
+                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp),
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White.copy(alpha = 0.85f),
+                    modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                )
+            }
         }
     }
 }
@@ -500,8 +529,8 @@ fun FloatingModeSwitcher(
                             if (isDragging) {
                                 isDragging = false
                                 if (latestSnap) {
-                                    dx = snapOffset(dx)
-                                    dy = snapOffset(dy)
+                                    dx = snapFloatingOffset(dx)
+                                    dy = snapFloatingOffset(dy)
                                 }
                                 latestSave(dx, dy)
                                 latestInteraction()
@@ -534,6 +563,9 @@ fun FloatingModeSwitcher(
                     Triple("MD", Icons.Default.EditNote, "Markdown-Workspace"),
                     Triple("DECK", Icons.Default.Dashboard, "4× Sortier-Deck"),
                     Triple("STUDIO", Icons.Default.Layers, "Multi-Spur-Studio"),
+                    Triple("WEB", Icons.Default.Language, "Web-Canvas & Offline-Browser"),
+                    Triple("KITCHEN", Icons.Default.RestaurantMenu, "Rezepte, Nährwerte & Timer"),
+                    Triple("TOOLS", Icons.Default.HomeRepairService, "Alltags-Hub (Einkauf, Budget, Rechner, Reader, Sensoren)"),
                     Triple("FILES", Icons.Default.FolderOpen, "Dateimanager"),
                     Triple("SETTINGS", Icons.Default.Settings, "Einstellungen")
                 )

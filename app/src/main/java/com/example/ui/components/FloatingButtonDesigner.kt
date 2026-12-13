@@ -184,17 +184,22 @@ fun CollectionBadgeAvatar(
     val imgUri = customImageUriFromIconKey(iconKey)
     val emoji = if (isEmojiIconKey(iconKey)) emojiTextFromIconKey(iconKey) else null
 
+    val isMini = size <= 24.dp
     Box(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
             .background(
                 if (isActive && imgUri == null) accentColor.copy(alpha = 0.92f)
-                else Color(0xFF141A29).copy(alpha = 0.90f)
+                else Color(0xFF141A29).copy(alpha = 0.92f)
             )
             .border(
-                width = if (isActive) 2.4.dp else 1.5.dp,
-                color = if (isActive) Color.White.copy(alpha = 0.90f) else accentColor.copy(alpha = 0.85f),
+                width = when {
+                    isMini -> 1.1.dp
+                    isActive -> 2.4.dp
+                    else -> 1.5.dp
+                },
+                color = if (isActive && !isMini) Color.White.copy(alpha = 0.90f) else accentColor.copy(alpha = 0.90f),
                 shape = CircleShape
             ),
         contentAlignment = Alignment.Center
@@ -207,7 +212,7 @@ fun CollectionBadgeAvatar(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
-                if (isActive) {
+                if (isActive && !isMini) {
                     Box(
                         modifier = Modifier
                             .fillMaxSize()
@@ -218,7 +223,7 @@ fun CollectionBadgeAvatar(
             emoji != null -> {
                 Text(
                     text = emoji.take(2),
-                    fontSize = (size.value * 0.44f).sp,
+                    fontSize = (size.value * if (isMini) 0.50f else 0.44f).sp,
                     textAlign = TextAlign.Center,
                     color = Color.White,
                     fontWeight = FontWeight.Bold
@@ -228,8 +233,8 @@ fun CollectionBadgeAvatar(
                 Icon(
                     imageVector = resolveStudioIcon(iconKey, kind),
                     contentDescription = contentDescription,
-                    tint = if (isActive) Color.White else accentColor,
-                    modifier = Modifier.size((size.value * 0.48f).dp)
+                    tint = if (isActive && !isMini) Color.White else accentColor,
+                    modifier = Modifier.size((size.value * if (isMini) 0.60f else 0.48f).dp)
                 )
             }
         }

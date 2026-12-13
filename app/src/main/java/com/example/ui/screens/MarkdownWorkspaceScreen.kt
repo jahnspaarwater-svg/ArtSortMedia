@@ -88,10 +88,17 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
+import com.example.ui.components.RadialPieNode
+import com.example.ui.components.RadialPieRing
+import com.example.ui.components.RadialPieTriggerPill
+import com.example.ui.components.UniversalRadialPieMenuOverlay
+import com.example.ui.components.studioSwipeDownToClose
+import com.example.ui.components.twoFingerContextMenu
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextRange
@@ -231,6 +238,7 @@ fun MarkdownWorkspaceScreen(
     var showCopyExportDialog by remember { mutableStateOf(false) }
     var editorFontSizeSp by remember { mutableIntStateOf(14) }
     var copyFeedback by remember { mutableStateOf<String?>(null) }
+    var pieMenuAnchor by remember { mutableStateOf<Offset?>(null) }
 
     val clipboardManager = LocalClipboardManager.current
 
@@ -377,28 +385,45 @@ fun MarkdownWorkspaceScreen(
         modifier = Modifier.fillMaxSize(),
         color = Color(0xFF0A0D14)
     ) {
-        Column(
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-                .imePadding()
+                .twoFingerContextMenu(enabled = pieMenuAnchor == null) { anchor ->
+                    pieMenuAnchor = anchor
+                }
         ) {
+            val pieViewportW = constraints.maxWidth.toFloat()
+            val pieViewportH = constraints.maxHeight.toFloat()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+                    .imePadding()
+            ) {
             // =================================================================
             // 1. TOP TOOLBAR (Back, View Mode Pills, Split Compare, Find, Outline, Explorer, Save)
             // =================================================================
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(Color(0xFF0E1320))
-                    .padding(horizontal = 4.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .background(Color(0xFF0B1120).copy(alpha = 0.96f))
+                    .studioSwipeDownToClose(onClose = onClose)
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                IconButton(
+                Surface(
                     onClick = onClose,
-                    modifier = Modifier.testTag("md_close_btn")
+                    shape = CircleShape,
+                    color = Color(0xFF131C30),
+                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.10f)),
+                    modifier = Modifier.size(38.dp).testTag("md_close_btn")
                 ) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, "Zurück", tint = Color.White)
+                    Box(contentAlignment = Alignment.Center) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, "Zurück", tint = Color.White, modifier = Modifier.size(19.dp))
+                    }
                 }
 
                 // Edit / Split / Preview Segmented Pills
@@ -1061,6 +1086,96 @@ fun MarkdownWorkspaceScreen(
                         color = if (isActiveDirty) accent else Color(0xFF34D399)
                     )
                 }
+            }
+            }
+
+            RadialPieTriggerPill(
+                label = "Pi-Menü",
+                accent = Color(0xFF818CF8),
+                testTagName = "md_pie_btn",
+                onClick = { pieMenuAnchor = Offset.Zero },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .navigationBarsPadding()
+                    .padding(end = 12.dp, bottom = 42.dp)
+            )
+
+            pieMenuAnchor?.let { anchor ->
+                val canUndoMd = activeId != null && undoStacks[activeId].orEmpty().isNotEmpty()
+                val rings = remember(viewMode, showFindBar, isActiveDirty, canUndoMd) {
+                    listOf(
+                        RadialPieRing(
+                            label = "Format",
+                            accentHex = 0xFF818CF8L,
+                            nodes = listOf(
+                                RadialPieNode("h1", "Titel #", Icons.Filled.Description, 0xFF38BDF8L),
+                                RadialPieNode("bold", "Fett", Icons.Filled.AutoAwesome, 0xFFFBBF24L),
+                                RadialPieNode("italic", "Kursiv", Icons.Filled.Lightbulb, 0xFFC084FCL),
+                                RadialPieNode("code", "Code", Icons.Filled.ContentCopy, 0xFF2DD4BFL),
+                                RadialPieNode("list", "Liste", Icons.AutoMirrored.Filled.FormatListBulleted, 0xFF34D399L),
+                                RadialPieNode("todo", "Aufgabe", Icons.Filled.CheckBox, 0xFF60A5FAL),
+                                RadialPieNode("link", "Wiki-Link", Icons.Filled.Link, 0xFFF472B6L),
+                                RadialPieNode("undo", "Undo", Icons.AutoMirrored.Filled.Undo, 0xFF94A3B8L, enabled = canUndoMd)
+                            )
+                        ),
+                        RadialPieRing(
+                            label = "Dokument",
+                            accentHex = 0xFF34D399L,
+                            nodes = listOf(
+                                RadialPieNode("mode", "Ansicht", Icons.Filled.ViewColumn, 0xFF38BDF8L),
+                                RadialPieNode("find", "Suchen", Icons.Filled.FindReplace, 0xFFFBBF24L, active = showFindBar),
+                                RadialPieNode("outline", "Gliederung", Icons.Filled.ManageSearch, 0xFFA78BFAL),
+                                RadialPieNode("templates", "Vorlagen", Icons.Filled.Add, 0xFF2DD4BFL),
+                                RadialPieNode("export", "Kopie/Exp", Icons.Filled.ContentCopy, 0xFF60A5FAL),
+                                RadialPieNode("font_up", "Text +", Icons.Filled.KeyboardArrowUp, 0xFFC084FCL),
+                                RadialPieNode("explorer", "Explorer", Icons.Filled.FolderOpen, 0xFFF59E0BL),
+                                RadialPieNode("save", "Speichern", Icons.Filled.Save, 0xFF34D399L, enabled = activeId != null)
+                            )
+                        )
+                    )
+                }
+                UniversalRadialPieMenuOverlay(
+                    anchorPx = anchor,
+                    viewportWidthPx = pieViewportW,
+                    viewportHeightPx = pieViewportH,
+                    rings = rings,
+                    initialRingIndex = 0,
+                    titleHint = "2-Finger-Tipp • Markdown Pi-Menü",
+                    onSelectNode = { id ->
+                        when (id) {
+                            "h1" -> applyFormatting("# ", "", "Überschrift")
+                            "bold" -> applyFormatting("**", "**", "Text")
+                            "italic" -> applyFormatting("*", "*", "Text")
+                            "code" -> applyFormatting("`", "`", "code")
+                            "list" -> applyFormatting("- ", "", "Punkt")
+                            "todo" -> applyFormatting("- [ ] ", "", "Aufgabe")
+                            "link" -> applyFormatting("[[", "]]", "Notiz")
+                            "undo" -> activeId?.let { tabId ->
+                                val stack = undoStacks[tabId]
+                                if (!stack.isNullOrEmpty()) {
+                                    val prev = stack.removeAt(stack.lastIndex)
+                                    redoStacks.getOrPut(tabId) { mutableListOf() }.add(currentText)
+                                    drafts[tabId] = TextFieldValue(prev, TextRange(prev.length))
+                                }
+                            }
+                            "mode" -> {
+                                val modes = MdViewMode.entries
+                                viewMode = modes[(modes.indexOf(viewMode) + 1) % modes.size]
+                            }
+                            "find" -> showFindBar = !showFindBar
+                            "outline" -> showOutlineDialog = true
+                            "templates" -> showTemplatesDialog = true
+                            "export" -> showCopyExportDialog = true
+                            "font_up" -> editorFontSizeSp = if (editorFontSizeSp >= 22) 12 else editorFontSizeSp + 2
+                            "explorer" -> onOpenExplorer()
+                            "save" -> activeId?.let { tabId ->
+                                savedSnapshots[tabId] = currentText
+                                onSaveTab(tabId, currentText)
+                            }
+                        }
+                    },
+                    onDismiss = { pieMenuAnchor = null }
+                )
             }
         }
     }

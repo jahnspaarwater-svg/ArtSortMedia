@@ -1,22 +1,22 @@
 package com.example.ui.screens
 
+import android.graphics.Bitmap
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -33,17 +33,26 @@ import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.RotateLeft
 import androidx.compose.material.icons.automirrored.filled.RotateRight
 import androidx.compose.material.icons.automirrored.filled.Undo
+import androidx.compose.material.icons.filled.ArrowOutward
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Brightness6
+import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.CheckBoxOutlineBlank
+import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Compare
 import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.Crop
+import androidx.compose.material.icons.filled.DeleteSweep
+import androidx.compose.material.icons.filled.Draw
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FilterBAndW
+import androidx.compose.material.icons.filled.Flare
 import androidx.compose.material.icons.filled.Flip
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.RadioButtonUnchecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.TextFields
@@ -63,9 +72,11 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -74,13 +85,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ColorFilter
 import androidx.compose.ui.graphics.ColorMatrix
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -89,13 +99,29 @@ import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.data.CropAspect
 import com.example.data.EditFilter
+import com.example.data.ImageBrushType
 import com.example.data.ImageColorMath
 import com.example.data.ImageEditOptions
 import com.example.data.ImageExportFormat
 import com.example.data.MediaFileEntity
 import com.example.data.MediaType
+import com.example.ui.components.RadialPieNode
+import com.example.ui.components.RadialPieRing
+import com.example.ui.components.RadialPieTriggerPill
+import com.example.ui.components.UniversalRadialPieMenuOverlay
+import com.example.ui.components.twoFingerContextMenu
+import com.example.data.NormalizedCropRect
+import com.example.ui.components.ImageEditorStageMode
+import com.example.ui.components.InteractiveImageEditorStage
+import com.example.ui.components.RotationRulerDial
+import com.example.ui.components.applyCoarseTransformBitmap
+import com.example.ui.components.decodeOrientedBitmap
 import com.example.ui.components.formatDurationMs
 import com.example.ui.theme.JetBrainsMonoFamily
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.util.Locale
+import kotlin.math.abs
 
 private val IMAGE_TEXT_COLOR_SWATCHES = listOf(
     0xFFFFFFFFL,
@@ -106,12 +132,29 @@ private val IMAGE_TEXT_COLOR_SWATCHES = listOf(
     0xFFF472B6L
 )
 
+private val PAINT_COLOR_SWATCHES = listOf(
+    0xFFFFFFFFL, // Weiß
+    0xFF111827L, // Schwarz
+    0xFFEF4444L, // Rot
+    0xFFFF7A2FL, // Orange
+    0xFFFACC15L, // Gelb
+    0xFF84CC16L, // Limette
+    0xFF10B981L, // Smaragd
+    0xFF06B6D4L, // Cyan
+    0xFF3B82F6L, // Blau
+    0xFFA855F7L, // Lila
+    0xFFEC4899L, // Pink
+    0xFF92400EL  // Braun
+)
+
 /**
- * Non-destructive Bild-Editor Pro (Bild Level 2 / 2s center hold):
- * - Format: Rotate ±90°, Flip H/V, Aspect Crop (Frei, 1:1, 4:3, 16:9, 9:16)
+ * Non-destructive Bild-Editor Pro (Bild Level 2 / 2s center hold or Explorer "Bearbeiten"):
+ * - Intuitive Crop & Rotate: interactive corner/edge/interior crop handles, Rule-of-Thirds grid,
+ *   2-finger twist + tactile fine-rotation dial (-45°..+45°) with auto-fit, ±90° rotate, Flip H/V, Aspect Presets
+ * - Multi-Brush Painting: Pen, Marker, Neon Glow, Arrow, Rect, Circle, real layer Eraser, 12 swatches, size slider
  * - 9 Studio Color Filters + live Color Tuning (Brightness, Contrast, Saturation, Warmth)
  * - Radial Vignette + Watermark/Caption Overlay + JPG/PNG export format
- * - Undo/Redo stack + Hold-to-Compare Before/After button
+ * - Full Undo/Redo stack + Hold-to-Compare Before/After button
  * Always saves as a new copy (`_editN.jpg/.png`) — never overwrites the original!
  */
 @Composable
@@ -122,18 +165,52 @@ fun ImageEditPanel(
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    BackHandler(onBack = onClose)
+
+    val context = LocalContext.current
     val accent = MaterialTheme.colorScheme.primary
     var opts by remember(image.id) { mutableStateOf(ImageEditOptions()) }
     val undoStack = remember(image.id) { mutableStateListOf<ImageEditOptions>() }
     val redoStack = remember(image.id) { mutableStateListOf<ImageEditOptions>() }
-    var activeToolTab by remember(image.id) { mutableIntStateOf(0) } // 0=Format, 1=Filter, 2=Farbe, 3=Effekte, 4=Text
+    // 0=Zuschnitt & Drehen, 1=Bemalen, 2=Filter, 3=Farbe, 4=Effekte, 5=Text
+    var activeToolTab by remember(image.id) { mutableIntStateOf(0) }
     var compareOriginal by remember(image.id) { mutableStateOf(false) }
+    var pieMenuAnchor by remember(image.id) { mutableStateOf<Offset?>(null) }
+
+    // Paint tool state
+    var activeBrush by remember(image.id) { mutableStateOf(ImageBrushType.PEN) }
+    var brushColorHex by remember(image.id) { mutableLongStateOf(0xFFEF4444L) }
+    var brushSizeNorm by remember(image.id) { mutableFloatStateOf(0.014f) }
+    var brushAlpha by remember(image.id) { mutableFloatStateOf(1.0f) }
+
+    // Snapshot saved at start of a continuous drag (crop/dial/slider) for clean single-step undo
+    var pendingDragSnapshot by remember(image.id) { mutableStateOf<ImageEditOptions?>(null) }
+
+    // Decode EXIF-oriented preview bitmap off the main thread
+    var originalBitmap by remember(image.id) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(image.uriString) {
+        originalBitmap = withContext(Dispatchers.IO) {
+            decodeOrientedBitmap(context, image.uriString, maxEdgePx = 1600)
+        }
+    }
+
+    val coarseBitmap = remember(originalBitmap, opts.rotation, opts.flipH, opts.flipV) {
+        originalBitmap?.let { applyCoarseTransformBitmap(it, opts.rotation, opts.flipH, opts.flipV) }
+    }
+    val coarseAspect = remember(coarseBitmap) {
+        coarseBitmap?.let { it.width.toFloat() / it.height.toFloat().coerceAtLeast(1f) } ?: 1f
+    }
+
+    fun pushUndo(snapshot: ImageEditOptions) {
+        if (undoStack.lastOrNull() == snapshot) return
+        undoStack.add(snapshot)
+        if (undoStack.size > 40) undoStack.removeAt(0)
+        redoStack.clear()
+    }
 
     fun commitEdit(next: ImageEditOptions) {
         if (next == opts) return
-        undoStack.add(opts)
-        if (undoStack.size > 30) undoStack.removeAt(0)
-        redoStack.clear()
+        pushUndo(opts)
         opts = next
     }
 
@@ -152,23 +229,33 @@ fun ImageEditPanel(
         )
     }
 
+    val stageMode = when (activeToolTab) {
+        0 -> ImageEditorStageMode.CROP_ROTATE
+        1 -> ImageEditorStageMode.PAINT
+        else -> ImageEditorStageMode.VIEW
+    }
+
     Surface(
         modifier = modifier
             .fillMaxSize()
             .testTag("image_editor_pro"),
         color = Color(0xFF090B10)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .statusBarsPadding()
-                .navigationBarsPadding()
-        ) {
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val pieViewportW = constraints.maxWidth.toFloat()
+            val pieViewportH = constraints.maxHeight.toFloat()
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .navigationBarsPadding()
+            ) {
             // 1. TOP BAR (Close, Title, Undo, Redo, Reset, Save Copy)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
+                    .padding(horizontal = 8.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 IconButton(
@@ -245,86 +332,56 @@ fun ImageEditPanel(
                 }
             }
 
-            // 2. LIVE PREVIEW CANVAS WITH CROP FRAME, VIGNETTE, CAPTION & HOLD-TO-COMPARE
+            // 2. INTERACTIVE WYSIWYG STAGE (CROP HANDLES + TWIST ROTATE + PAINT LAYER + COMPARE)
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 6.dp)
-                    .clip(RoundedCornerShape(20.dp))
-                    .background(Color(0xFF05070B))
-                    .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(20.dp)),
-                contentAlignment = Alignment.Center
+                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .twoFingerContextMenu(enabled = pieMenuAnchor == null) { anchor ->
+                        pieMenuAnchor = anchor
+                    }
             ) {
-                val aspectRatio = if (compareOriginal) null else opts.cropAspect.ratio
-                val frameModifier = if (aspectRatio != null) {
-                    Modifier
-                        .fillMaxSize()
-                        .padding(10.dp)
-                        .aspectRatio(aspectRatio, matchHeightConstraintsFirst = false)
-                        .clip(RoundedCornerShape(12.dp))
-                        .border(1.5.dp, accent.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
-                } else {
-                    Modifier.fillMaxSize()
-                }
-
-                Box(modifier = frameModifier, contentAlignment = Alignment.Center) {
-                    AsyncImage(
-                        model = image.uriString,
-                        contentDescription = image.name,
-                        contentScale = if (aspectRatio != null) ContentScale.Crop else ContentScale.Fit,
-                        colorFilter = liveColorFilter,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (!compareOriginal) {
-                                    rotationZ = opts.rotation
-                                    scaleX = if (opts.flipH) -1f else 1f
-                                    scaleY = if (opts.flipV) -1f else 1f
-                                }
-                            }
-                    )
-
-                    // Live Radial Vignette Preview
-                    if (!compareOriginal && opts.vignette > 0.02f) {
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val radius = (maxOf(size.width, size.height) * 0.72f).coerceAtLeast(1f)
-                            drawRect(
-                                brush = Brush.radialGradient(
-                                    colors = listOf(
-                                        Color.Transparent,
-                                        Color.Transparent,
-                                        Color.Black.copy(alpha = (opts.vignette * 0.85f).coerceIn(0f, 0.85f))
-                                    ),
-                                    center = Offset(size.width / 2f, size.height / 2f),
-                                    radius = radius
-                                )
-                            )
+                InteractiveImageEditorStage(
+                    originalBitmap = originalBitmap,
+                    coarseBitmap = coarseBitmap,
+                    opts = opts,
+                    liveColorFilter = liveColorFilter,
+                    stageMode = stageMode,
+                    compareOriginal = compareOriginal,
+                    activeBrush = activeBrush,
+                    brushColorHex = brushColorHex,
+                    brushSizeNorm = brushSizeNorm,
+                    brushAlpha = brushAlpha,
+                    onUpdateCropRectLive = { liveRect ->
+                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                        opts = opts.copy(cropRect = liveRect)
+                    },
+                    onCommitCropRect = { finalRect ->
+                        val base = pendingDragSnapshot ?: opts
+                        pendingDragSnapshot = null
+                        if (base.cropRect != finalRect) {
+                            pushUndo(base)
+                            opts = opts.copy(cropRect = finalRect)
                         }
-                    }
-
-                    // Live Watermark / Caption Text Preview
-                    if (!compareOriginal && opts.overlayText.isNotBlank()) {
-                        Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = Color.Black.copy(alpha = 0.62f),
-                            modifier = Modifier
-                                .align(Alignment.BottomCenter)
-                                .padding(horizontal = 16.dp, vertical = 14.dp)
-                        ) {
-                            Text(
-                                text = opts.overlayText,
-                                color = Color(opts.overlayTextColorHex),
-                                style = MaterialTheme.typography.titleMedium,
-                                fontWeight = FontWeight.Bold,
-                                textAlign = TextAlign.Center,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                            )
+                    },
+                    onUpdateFineRotationLive = { liveDeg ->
+                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                        opts = opts.copy(fineRotation = liveDeg)
+                    },
+                    onCommitFineRotation = { finalDeg ->
+                        val base = pendingDragSnapshot ?: opts
+                        pendingDragSnapshot = null
+                        if (abs(base.fineRotation - finalDeg) > 0.05f) {
+                            pushUndo(base)
+                            opts = opts.copy(fineRotation = finalDeg)
                         }
-                    }
-                }
+                    },
+                    onAddStroke = { stroke ->
+                        commitEdit(opts.copy(strokes = opts.strokes + stroke))
+                    },
+                    modifier = Modifier.fillMaxSize()
+                )
 
                 // Active Status Badge (top-left)
                 if (compareOriginal) {
@@ -344,26 +401,38 @@ fun ImageEditPanel(
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
                         )
                     }
-                } else if (opts.cropAspect != CropAspect.FREE || opts.filter != EditFilter.NONE) {
-                    Surface(
-                        shape = RoundedCornerShape(10.dp),
-                        color = Color.Black.copy(alpha = 0.68f),
-                        modifier = Modifier
-                            .align(Alignment.TopStart)
-                            .padding(10.dp)
-                    ) {
-                        val badge = buildList {
-                            if (opts.cropAspect != CropAspect.FREE) add(opts.cropAspect.label)
-                            if (opts.filter != EditFilter.NONE) add(opts.filter.label)
-                            if (opts.rotation != 0f) add("${opts.rotation.toInt()}°")
-                        }.joinToString(" · ")
-                        Text(
-                            text = badge,
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = JetBrainsMonoFamily,
-                            color = accent,
-                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                        )
+                } else {
+                    val statusItems = buildList {
+                        if (stageMode == ImageEditorStageMode.PAINT) add(activeBrush.label)
+                        if (opts.cropAspect != CropAspect.FREE) add(opts.cropAspect.label)
+                        else if (!opts.cropRect.isFull) add("Zuschnitt")
+                        val totalDeg = opts.rotation + opts.fineRotation
+                        if (abs(totalDeg) > 0.05f) {
+                            add(
+                                if (abs(opts.fineRotation) > 0.05f)
+                                    String.format(Locale.US, "%.1f°", totalDeg)
+                                else "${opts.rotation.toInt()}°"
+                            )
+                        }
+                        if (opts.strokes.isNotEmpty()) add("${opts.strokes.size} Striche")
+                        if (opts.filter != EditFilter.NONE) add(opts.filter.label)
+                    }
+                    if (statusItems.isNotEmpty()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = Color.Black.copy(alpha = 0.72f),
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(10.dp)
+                        ) {
+                            Text(
+                                text = statusItems.joinToString(" · "),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = JetBrainsMonoFamily,
+                                color = accent,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
                     }
                 }
 
@@ -404,24 +473,24 @@ fun ImageEditPanel(
                         )
                     }
                 }
+
+                // Compact Radial Pie Menu Trigger Pill (bottom-end of stage; 2-Finger-Tap also opens it)
+                RadialPieTriggerPill(
+                    label = "Pi-Menü",
+                    accent = Color(0xFF38BDF8),
+                    testTagName = "image_editor_pie_btn",
+                    onClick = { pieMenuAnchor = Offset.Zero },
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(10.dp)
+                )
             }
 
-            // 3. SWIPEABLE PRO TOOL DOCK (5 TABS)
-            var dragAccum by remember { mutableFloatStateOf(0f) }
+            // 3. STUDIO PRO TOOL DOCK (6 TABS)
             Surface(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 12.dp, vertical = 8.dp)
-                    .pointerInput(Unit) {
-                        detectHorizontalDragGestures(
-                            onDragEnd = {
-                                if (dragAccum < -65f) activeToolTab = (activeToolTab + 1) % 5
-                                else if (dragAccum > 65f) activeToolTab = (activeToolTab + 4) % 5
-                                dragAccum = 0f
-                            },
-                            onHorizontalDrag = { _, dragAmount -> dragAccum += dragAmount }
-                        )
-                    },
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 shape = RoundedCornerShape(22.dp),
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 border = BorderStroke(1.dp, Color.White.copy(alpha = 0.08f))
@@ -434,11 +503,12 @@ fun ImageEditPanel(
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         listOf(
-                            Triple(0, "Format", Icons.Default.Crop),
-                            Triple(1, "Filter", Icons.Default.FilterBAndW),
-                            Triple(2, "Farbe", Icons.Default.Brightness6),
-                            Triple(3, "Effekte", Icons.Default.AutoAwesome),
-                            Triple(4, "Text", Icons.Default.TextFields)
+                            Triple(0, "Drehen & Schnitt", Icons.Default.Crop),
+                            Triple(1, "Bemalen", Icons.Default.Brush),
+                            Triple(2, "Filter", Icons.Default.FilterBAndW),
+                            Triple(3, "Farbe", Icons.Default.Brightness6),
+                            Triple(4, "Effekte", Icons.Default.AutoAwesome),
+                            Triple(5, "Text", Icons.Default.TextFields)
                         ).forEach { (idx, label, icon) ->
                             FilterChip(
                                 selected = activeToolTab == idx,
@@ -453,15 +523,41 @@ fun ImageEditPanel(
                     Spacer(Modifier.height(10.dp))
 
                     when (activeToolTab) {
-                        // TAB 0: FORMAT (Rotate ±90°, Flip H/V, Aspect Crop)
+                        // TAB 0: INTUITIVE ROTATE & CROP (Fine Ruler Dial, ±90°, Flip H/V, Aspect Presets)
                         0 -> {
-                            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                RotationRulerDial(
+                                    degrees = opts.fineRotation,
+                                    accent = accent,
+                                    onDegreesChangeLive = { liveDeg ->
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(fineRotation = liveDeg)
+                                    },
+                                    onDegreesCommit = { finalDeg ->
+                                        val base = pendingDragSnapshot ?: opts
+                                        pendingDragSnapshot = null
+                                        if (abs(base.fineRotation - finalDeg) > 0.01f) {
+                                            pushUndo(base)
+                                            opts = opts.copy(fineRotation = finalDeg)
+                                        } else {
+                                            opts = opts.copy(fineRotation = finalDeg)
+                                        }
+                                    }
+                                )
+
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     OutlinedButton(
-                                        onClick = { commitEdit(opts.copy(rotation = (opts.rotation - 90f + 360f) % 360f)) },
+                                        onClick = {
+                                            val nextRot = (opts.rotation - 90f + 360f) % 360f
+                                            val nextAspect = 1f / coarseAspect.coerceAtLeast(0.05f)
+                                            val nextCrop = opts.cropAspect.ratio?.let {
+                                                NormalizedCropRect.centeredForAspect(nextAspect, it)
+                                            } ?: NormalizedCropRect.FULL
+                                            commitEdit(opts.copy(rotation = nextRot, cropRect = nextCrop))
+                                        },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                                         modifier = Modifier.weight(1f).testTag("image_rotate_left")
                                     ) {
@@ -470,7 +566,14 @@ fun ImageEditPanel(
                                         Text("-90°", style = MaterialTheme.typography.labelSmall)
                                     }
                                     OutlinedButton(
-                                        onClick = { commitEdit(opts.copy(rotation = (opts.rotation + 90f) % 360f)) },
+                                        onClick = {
+                                            val nextRot = (opts.rotation + 90f) % 360f
+                                            val nextAspect = 1f / coarseAspect.coerceAtLeast(0.05f)
+                                            val nextCrop = opts.cropAspect.ratio?.let {
+                                                NormalizedCropRect.centeredForAspect(nextAspect, it)
+                                            } ?: NormalizedCropRect.FULL
+                                            commitEdit(opts.copy(rotation = nextRot, cropRect = nextCrop))
+                                        },
                                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
                                         modifier = Modifier.weight(1f).testTag("image_rotate_right")
                                     ) {
@@ -482,7 +585,7 @@ fun ImageEditPanel(
                                         selected = opts.flipH,
                                         onClick = { commitEdit(opts.copy(flipH = !opts.flipH)) },
                                         leadingIcon = { Icon(Icons.Default.Flip, null, modifier = Modifier.size(15.dp)) },
-                                        label = { Text("Spiegeln H", style = MaterialTheme.typography.labelSmall) },
+                                        label = { Text("H", style = MaterialTheme.typography.labelSmall) },
                                         modifier = Modifier.testTag("image_flip_h")
                                     )
                                     FilterChip(
@@ -500,15 +603,17 @@ fun ImageEditPanel(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        "Zuschnitt:",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
                                     CropAspect.entries.forEach { aspect ->
                                         val sel = opts.cropAspect == aspect
                                         Surface(
-                                            onClick = { commitEdit(opts.copy(cropAspect = aspect)) },
+                                            onClick = {
+                                                val nextCrop = if (aspect.ratio != null) {
+                                                    NormalizedCropRect.centeredForAspect(coarseAspect, aspect.ratio)
+                                                } else {
+                                                    opts.cropRect
+                                                }
+                                                commitEdit(opts.copy(cropAspect = aspect, cropRect = nextCrop))
+                                            },
                                             shape = RoundedCornerShape(10.dp),
                                             color = if (sel) accent.copy(alpha = 0.24f) else Color(0xFF171E30),
                                             border = BorderStroke(
@@ -527,12 +632,192 @@ fun ImageEditPanel(
                                             )
                                         }
                                     }
+                                    if (!opts.cropRect.isFull) {
+                                        Surface(
+                                            onClick = {
+                                                commitEdit(
+                                                    opts.copy(
+                                                        cropAspect = CropAspect.FREE,
+                                                        cropRect = NormalizedCropRect.FULL
+                                                    )
+                                                )
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF2B1822),
+                                            border = BorderStroke(1.dp, Color(0xFFF43F5E).copy(alpha = 0.55f)),
+                                            modifier = Modifier.testTag("image_crop_reset_rect")
+                                        ) {
+                                            Text(
+                                                text = "Vollbild",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = Color(0xFFFDA4AF),
+                                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
 
-                        // TAB 1: 9 STUDIO FILTERS
+                        // TAB 1: BEMALEN (Pen, Marker, Neon, Arrow, Rect, Circle, Eraser + 12 Colors + Size)
                         1 -> {
+                            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                // Brush mode chips
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    ImageBrushType.entries.forEach { brush ->
+                                        val sel = activeBrush == brush
+                                        val icon = when (brush) {
+                                            ImageBrushType.PEN -> Icons.Default.Edit
+                                            ImageBrushType.MARKER -> Icons.Default.Draw
+                                            ImageBrushType.NEON -> Icons.Default.Flare
+                                            ImageBrushType.ARROW -> Icons.Default.ArrowOutward
+                                            ImageBrushType.RECT -> Icons.Default.CheckBoxOutlineBlank
+                                            ImageBrushType.CIRCLE -> Icons.Default.RadioButtonUnchecked
+                                            ImageBrushType.ERASER -> Icons.Default.CleaningServices
+                                        }
+                                        Surface(
+                                            onClick = { activeBrush = brush },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = if (sel) accent.copy(alpha = 0.24f) else Color(0xFF171E30),
+                                            border = BorderStroke(
+                                                width = if (sel) 1.5.dp else 1.dp,
+                                                color = if (sel) accent else Color.White.copy(alpha = 0.10f)
+                                            ),
+                                            modifier = Modifier.testTag("image_brush_${brush.name.lowercase()}")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    icon,
+                                                    contentDescription = brush.label,
+                                                    tint = if (sel) accent else Color.White,
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = brush.label,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+                                                    color = if (sel) accent else Color.White
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    if (opts.strokes.isNotEmpty()) {
+                                        Surface(
+                                            onClick = { commitEdit(opts.copy(strokes = emptyList())) },
+                                            shape = RoundedCornerShape(10.dp),
+                                            color = Color(0xFF2B1822),
+                                            border = BorderStroke(1.dp, Color(0xFFF43F5E).copy(alpha = 0.5f)),
+                                            modifier = Modifier.testTag("image_paint_clear_all")
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.DeleteSweep,
+                                                    contentDescription = "Alle Zeichnungen löschen",
+                                                    tint = Color(0xFFFDA4AF),
+                                                    modifier = Modifier.size(14.dp)
+                                                )
+                                                Text(
+                                                    text = "Leeren",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Color(0xFFFDA4AF)
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 12 Studio Color Swatches
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    PAINT_COLOR_SWATCHES.forEachIndexed { idx, hex ->
+                                        val sel = brushColorHex == hex && activeBrush != ImageBrushType.ERASER
+                                        Box(
+                                            modifier = Modifier
+                                                .size(28.dp)
+                                                .clip(CircleShape)
+                                                .background(Color(hex))
+                                                .border(
+                                                    width = if (sel) 2.5.dp else 1.dp,
+                                                    color = if (sel) accent else Color.White.copy(alpha = 0.28f),
+                                                    shape = CircleShape
+                                                )
+                                                .clickable {
+                                                    brushColorHex = hex
+                                                    if (activeBrush == ImageBrushType.ERASER) {
+                                                        activeBrush = ImageBrushType.PEN
+                                                    }
+                                                }
+                                                .testTag("image_paint_color_$idx")
+                                        )
+                                    }
+                                }
+
+                                // Brush thickness slider with live preview dot
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.size(28.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        val dotDp = (6f + ((brushSizeNorm - 0.005f) / 0.050f) * 18f).coerceIn(6f, 24f).dp
+                                        Box(
+                                            modifier = Modifier
+                                                .size(dotDp)
+                                                .clip(CircleShape)
+                                                .background(
+                                                    if (activeBrush == ImageBrushType.ERASER) Color.White.copy(alpha = 0.85f)
+                                                    else Color(brushColorHex).copy(alpha = brushAlpha)
+                                                )
+                                                .border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                                        )
+                                    }
+                                    Slider(
+                                        value = brushSizeNorm,
+                                        onValueChange = { brushSizeNorm = it },
+                                        valueRange = 0.005f..0.055f,
+                                        colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent),
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(28.dp)
+                                            .testTag("image_brush_size_slider")
+                                    )
+                                    Text(
+                                        text = "${(brushSizeNorm * 1000f).toInt()}px",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontFamily = JetBrainsMonoFamily,
+                                        color = accent,
+                                        textAlign = TextAlign.End,
+                                        modifier = Modifier.width(40.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        // TAB 2: 9 STUDIO FILTERS
+                        2 -> {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -575,8 +860,8 @@ fun ImageEditPanel(
                             }
                         }
 
-                        // TAB 2: COLOR GRADING (Helligkeit, Kontrast, Sättigung, Wärme)
-                        2 -> {
+                        // TAB 3: COLOR GRADING (Helligkeit, Kontrast, Sättigung, Wärme)
+                        3 -> {
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 ImageTuneSlider(
                                     label = "Helligkeit",
@@ -584,8 +869,14 @@ fun ImageEditPanel(
                                     value = opts.brightness,
                                     range = 0.4f..1.6f,
                                     accent = accent,
-                                    onValueChange = { opts = opts.copy(brightness = it) },
-                                    onValueChangeFinished = { undoStack.add(opts) }
+                                    onValueChange = {
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(brightness = it)
+                                    },
+                                    onValueChangeFinished = {
+                                        pendingDragSnapshot?.let { pushUndo(it) }
+                                        pendingDragSnapshot = null
+                                    }
                                 )
                                 ImageTuneSlider(
                                     label = "Kontrast",
@@ -593,8 +884,14 @@ fun ImageEditPanel(
                                     value = opts.contrast,
                                     range = 0.5f..1.6f,
                                     accent = accent,
-                                    onValueChange = { opts = opts.copy(contrast = it) },
-                                    onValueChangeFinished = { undoStack.add(opts) }
+                                    onValueChange = {
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(contrast = it)
+                                    },
+                                    onValueChangeFinished = {
+                                        pendingDragSnapshot?.let { pushUndo(it) }
+                                        pendingDragSnapshot = null
+                                    }
                                 )
                                 ImageTuneSlider(
                                     label = "Sättigung",
@@ -602,8 +899,14 @@ fun ImageEditPanel(
                                     value = opts.saturation,
                                     range = 0.0f..2.0f,
                                     accent = accent,
-                                    onValueChange = { opts = opts.copy(saturation = it) },
-                                    onValueChangeFinished = { undoStack.add(opts) }
+                                    onValueChange = {
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(saturation = it)
+                                    },
+                                    onValueChangeFinished = {
+                                        pendingDragSnapshot?.let { pushUndo(it) }
+                                        pendingDragSnapshot = null
+                                    }
                                 )
                                 ImageTuneSlider(
                                     label = "Wärme",
@@ -611,14 +914,20 @@ fun ImageEditPanel(
                                     value = opts.warmth,
                                     range = -0.4f..0.4f,
                                     accent = accent,
-                                    onValueChange = { opts = opts.copy(warmth = it) },
-                                    onValueChangeFinished = { undoStack.add(opts) }
+                                    onValueChange = {
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(warmth = it)
+                                    },
+                                    onValueChangeFinished = {
+                                        pendingDragSnapshot?.let { pushUndo(it) }
+                                        pendingDragSnapshot = null
+                                    }
                                 )
                             }
                         }
 
-                        // TAB 3: EFFECTS (Vignette & Export Format JPG/PNG)
-                        3 -> {
+                        // TAB 4: EFFECTS (Vignette & Export Format JPG/PNG)
+                        4 -> {
                             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                                 ImageTuneSlider(
                                     label = "Vignette",
@@ -626,8 +935,14 @@ fun ImageEditPanel(
                                     value = opts.vignette,
                                     range = 0f..1.0f,
                                     accent = accent,
-                                    onValueChange = { opts = opts.copy(vignette = it) },
-                                    onValueChangeFinished = { undoStack.add(opts) }
+                                    onValueChange = {
+                                        if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                        opts = opts.copy(vignette = it)
+                                    },
+                                    onValueChangeFinished = {
+                                        pendingDragSnapshot?.let { pushUndo(it) }
+                                        pendingDragSnapshot = null
+                                    }
                                 )
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -655,11 +970,28 @@ fun ImageEditPanel(
                                         }
                                     }
                                 }
+                                if (opts.exportFormat == ImageExportFormat.JPG) {
+                                    ImageTuneSlider(
+                                        label = "JPG-Qualität",
+                                        valueText = "${opts.exportQuality}%",
+                                        value = opts.exportQuality.toFloat(),
+                                        range = 30f..100f,
+                                        accent = accent,
+                                        onValueChange = {
+                                            if (pendingDragSnapshot == null) pendingDragSnapshot = opts
+                                            opts = opts.copy(exportQuality = it.toInt())
+                                        },
+                                        onValueChangeFinished = {
+                                            pendingDragSnapshot?.let { pushUndo(it) }
+                                            pendingDragSnapshot = null
+                                        }
+                                    )
+                                }
                             }
                         }
 
-                        // TAB 4: WATERMARK / CAPTION TEXT OVERLAY
-                        4 -> {
+                        // TAB 5: WATERMARK / CAPTION TEXT OVERLAY
+                        5 -> {
                             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
                                     value = opts.overlayText,
@@ -703,6 +1035,74 @@ fun ImageEditPanel(
                         }
                     }
                 }
+            }
+            }
+
+            pieMenuAnchor?.let { anchor ->
+                val rings = remember(activeToolTab, activeBrush, compareOriginal, undoStack.size, isSaving) {
+                    listOf(
+                        RadialPieRing(
+                            label = "Werkzeuge",
+                            accentHex = 0xFF38BDF8L,
+                            nodes = listOf(
+                                RadialPieNode("crop", "Zuschnitt", Icons.Default.Crop, 0xFF38BDF8L, active = activeToolTab == 0),
+                                RadialPieNode("pen", "Pinsel", Icons.Default.Draw, 0xFF34D399L, active = activeToolTab == 1 && activeBrush == ImageBrushType.PEN),
+                                RadialPieNode("marker", "Marker", Icons.Default.Brush, 0xFFFBBF24L, active = activeToolTab == 1 && activeBrush == ImageBrushType.MARKER),
+                                RadialPieNode("neon", "Neon", Icons.Default.Flare, 0xFFC084FCL, active = activeToolTab == 1 && activeBrush == ImageBrushType.NEON),
+                                RadialPieNode("arrow", "Pfeil", Icons.Default.ArrowOutward, 0xFFF97316L, active = activeToolTab == 1 && activeBrush == ImageBrushType.ARROW),
+                                RadialPieNode("eraser", "Radierer", Icons.Default.CleaningServices, 0xFFF87171L, active = activeToolTab == 1 && activeBrush == ImageBrushType.ERASER),
+                                RadialPieNode("filter", "Filter", Icons.Default.FilterBAndW, 0xFFA78BFAL, active = activeToolTab == 2),
+                                RadialPieNode("tune", "Farbe", Icons.Default.Brightness6, 0xFF2DD4BFL, active = activeToolTab == 3)
+                            )
+                        ),
+                        RadialPieRing(
+                            label = "Aktionen",
+                            accentHex = 0xFF34D399L,
+                            nodes = listOf(
+                                RadialPieNode("rot90", "+90°", Icons.AutoMirrored.Filled.RotateRight, 0xFF38BDF8L),
+                                RadialPieNode("flip_h", "Spiegeln H", Icons.Default.Flip, 0xFF2DD4BFL, active = opts.flipH),
+                                RadialPieNode("flip_v", "Spiegeln V", Icons.AutoMirrored.Filled.RotateLeft, 0xFF60A5FAL, active = opts.flipV),
+                                RadialPieNode("compare", "Original", Icons.Default.Compare, 0xFF10B981L, active = compareOriginal),
+                                RadialPieNode("effects", "Effekte", Icons.Default.AutoAwesome, 0xFFC084FCL, active = activeToolTab == 4),
+                                RadialPieNode("text", "Text", Icons.Default.TextFields, 0xFFFBBF24L, active = activeToolTab == 5),
+                                RadialPieNode("undo", "Undo", Icons.AutoMirrored.Filled.Undo, 0xFF94A3B8L, enabled = undoStack.isNotEmpty()),
+                                RadialPieNode("save", "Kopie", Icons.Default.Save, 0xFF34D399L, enabled = !isSaving)
+                            )
+                        )
+                    )
+                }
+                UniversalRadialPieMenuOverlay(
+                    anchorPx = anchor,
+                    viewportWidthPx = pieViewportW,
+                    viewportHeightPx = pieViewportH,
+                    rings = rings,
+                    initialRingIndex = 0,
+                    titleHint = "2-Finger-Tipp • Bild-Editor Pi-Menü",
+                    onSelectNode = { id ->
+                        when (id) {
+                            "crop" -> activeToolTab = 0
+                            "pen" -> { activeToolTab = 1; activeBrush = ImageBrushType.PEN }
+                            "marker" -> { activeToolTab = 1; activeBrush = ImageBrushType.MARKER }
+                            "neon" -> { activeToolTab = 1; activeBrush = ImageBrushType.NEON }
+                            "arrow" -> { activeToolTab = 1; activeBrush = ImageBrushType.ARROW }
+                            "eraser" -> { activeToolTab = 1; activeBrush = ImageBrushType.ERASER }
+                            "filter" -> activeToolTab = 2
+                            "tune" -> activeToolTab = 3
+                            "effects" -> activeToolTab = 4
+                            "text" -> activeToolTab = 5
+                            "rot90" -> commitEdit(opts.copy(rotation = (opts.rotation + 90f) % 360f))
+                            "flip_h" -> commitEdit(opts.copy(flipH = !opts.flipH))
+                            "flip_v" -> commitEdit(opts.copy(flipV = !opts.flipV))
+                            "compare" -> compareOriginal = !compareOriginal
+                            "undo" -> if (undoStack.isNotEmpty()) {
+                                redoStack.add(opts)
+                                opts = undoStack.removeAt(undoStack.lastIndex)
+                            }
+                            "save" -> if (!isSaving) onSaveCopy(opts)
+                        }
+                    },
+                    onDismiss = { pieMenuAnchor = null }
+                )
             }
         }
     }

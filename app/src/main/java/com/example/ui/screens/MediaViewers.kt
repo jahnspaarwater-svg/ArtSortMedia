@@ -8,6 +8,7 @@ import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -34,9 +35,11 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.GraphicEq
@@ -45,14 +48,17 @@ import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.SwapHoriz
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -72,11 +78,16 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -87,8 +98,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.data.AppSettings
+import com.example.data.MediaCollectionEntity
 import com.example.data.MediaFileEntity
 import com.example.media.AudioPlaybackState
+import com.example.ui.components.MediaDragToFloatingController
 import com.example.ui.components.formatDurationMs
 import com.example.ui.theme.JetBrainsMonoFamily
 import kotlinx.coroutines.Job
@@ -114,10 +127,14 @@ fun ImageStageViewer(
     onTapToggleBars: () -> Unit,
     onHoldForEditor: () -> Unit,
     onZoomChanged: (Boolean) -> Unit,
+    dragController: MediaDragToFloatingController? = null,
+    onDragDropAssign: (MediaFileEntity, MediaCollectionEntity, Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val magneticSlopPx = with(density) { 30.dp.toPx() }
 
     val currentOnNext by rememberUpdatedState(onNext)
     val currentOnPrev by rememberUpdatedState(onPrev)
@@ -125,12 +142,16 @@ fun ImageStageViewer(
     val currentOnTap by rememberUpdatedState(onTapToggleBars)
     val currentOnHold by rememberUpdatedState(onHoldForEditor)
     val currentOnZoom by rememberUpdatedState(onZoomChanged)
+    val currentDragController by rememberUpdatedState(dragController)
+    val currentOnDragDropAssign by rememberUpdatedState(onDragDropAssign)
+    val currentImage by rememberUpdatedState(image)
     val threshold by rememberUpdatedState(settings.swipeThresholdPx.toFloat())
     val maxZoom by rememberUpdatedState(settings.imageMaxZoom)
 
     var scale by remember(image?.id) { mutableFloatStateOf(1f) }
     var panOffset by remember(image?.id) { mutableStateOf(Offset.Zero) }
     var holdProgress by remember { mutableFloatStateOf(0f) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     LaunchedEffect(image?.id) {
         scale = 1f
@@ -138,9 +159,12 @@ fun ImageStageViewer(
         currentOnZoom(false)
     }
 
-    val stageBg = when (settings.imageBgIndex) {
-        2 -> Color.White
-        1 -> MaterialTheme.colorScheme.background
+    val directMoveActive = dragController?.isDirectMoveControllingStage(image?.id) == true
+    val hiddenForMoveCommit = dragController?.isStageHiddenForMove(image?.id) == true
+    val stageBg = when {
+        directMoveActive || hiddenForMoveCommit -> Color(0xFF04060A)
+        settings.imageBgIndex == 2 -> Color.White
+        settings.imageBgIndex == 1 -> MaterialTheme.colorScheme.background
         else -> Color.Black
     }
 
@@ -148,31 +172,53 @@ fun ImageStageViewer(
         modifier = modifier
             .fillMaxSize()
             .background(stageBg)
+            .onGloballyPositioned { stageCoords = it }
             .pointerInput(image?.id) {
                 val flingVel = 820f
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val tracker = androidx.compose.ui.input.pointer.util.VelocityTracker()
                     tracker.addPosition(down.uptimeMillis, down.position)
+                    val downPos = down.position
                     var totalDx = 0f
                     var totalDy = 0f
                     var maxPointers = 1
                     var holdTriggered = false
                     var movedBeyondSlop = false
+                    var dragArmed = false
+                    var dragStarted = false
 
                     val holdJob: Job = scope.launch {
-                        val steps = 40
-                        val stepDelay = 2000L / steps
-                        for (i in 1..steps) {
-                            delay(stepDelay)
-                            if (movedBeyondSlop || maxPointers > 1 || scale > 1.05f) {
+                        val startMs = System.currentTimeMillis()
+                        val editorHoldMs = 2000L
+                        val dragArmMs = 500L
+                        while (true) {
+                            delay(24L)
+                            if (movedBeyondSlop || dragStarted || maxPointers > 1 || scale > 1.05f) {
                                 holdProgress = 0f
                                 return@launch
                             }
-                            if (i > 6) {
-                                holdProgress = i.toFloat() / steps.toFloat()
+                            val elapsed = System.currentTimeMillis() - startMs
+                            if (elapsed >= dragArmMs && !dragArmed) {
+                                val media = currentImage
+                                val dc = currentDragController
+                                if (media != null && dc != null) {
+                                    dragArmed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val coords = stageCoords
+                                    val rootPos = coords?.localToRoot(downPos) ?: downPos
+                                    val center = coords?.boundsInRoot()?.center
+                                        ?: Offset(size.width / 2f, size.height / 2f)
+                                    dc.armDrag(media, rootPos, center)
+                                }
                             }
+                            if (elapsed >= 600L) {
+                                holdProgress = ((elapsed - dragArmMs).toFloat() / (editorHoldMs - dragArmMs).toFloat()).coerceIn(0f, 1f)
+                            }
+                            if (elapsed >= editorHoldMs) break
                         }
+                        dragArmed = false
+                        currentDragController?.cancelArmed()
                         holdTriggered = true
                         holdProgress = 0f
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -186,11 +232,22 @@ fun ImageStageViewer(
 
                         if (pressedCount == 0) break
 
+                        if (dragStarted) {
+                            val change = event.changes.firstOrNull() ?: continue
+                            val coords = stageCoords
+                            val rootPos = coords?.localToRoot(change.position) ?: change.position
+                            currentDragController?.updateDrag(rootPos, magneticSlopPx)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            continue
+                        }
+
                         if (pressedCount >= 2 || scale > 1.02f) {
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
                             if (zoomChange != 1f || pressedCount >= 2) {
                                 movedBeyondSlop = true
+                                dragArmed = false
+                                currentDragController?.cancelArmed()
                                 holdJob.cancel()
                                 holdProgress = 0f
                                 val nextScale = (scale * zoomChange).coerceIn(1f, maxZoom)
@@ -211,6 +268,8 @@ fun ImageStageViewer(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else if (scale > 1.02f) {
                                 movedBeyondSlop = true
+                                dragArmed = false
+                                currentDragController?.cancelArmed()
                                 holdJob.cancel()
                                 holdProgress = 0f
                                 val maxX = size.width * (scale - 1f) / 2f
@@ -227,7 +286,22 @@ fun ImageStageViewer(
                             totalDx += delta.x
                             totalDy += delta.y
                             tracker.addPosition(change.uptimeMillis, change.position)
-                            if (hypot(totalDx, totalDy) > 22f) {
+                            val dist = hypot(totalDx, totalDy)
+                            if (dragArmed && dist > 10f) {
+                                dragStarted = true
+                                movedBeyondSlop = true
+                                holdJob.cancel()
+                                holdProgress = 0f
+                                val media = currentImage
+                                val coords = stageCoords
+                                val rootPos = coords?.localToRoot(change.position) ?: change.position
+                                val center = coords?.boundsInRoot()?.center
+                                    ?: Offset(size.width / 2f, size.height / 2f)
+                                if (media != null) {
+                                    currentDragController?.beginDragging(media, rootPos, center, magneticSlopPx)
+                                }
+                                change.consume()
+                            } else if (!dragArmed && dist > 22f) {
                                 movedBeyondSlop = true
                                 holdJob.cancel()
                                 holdProgress = 0f
@@ -238,7 +312,11 @@ fun ImageStageViewer(
                     holdJob.cancel()
                     holdProgress = 0f
 
-                    if (!holdTriggered && maxPointers == 1 && scale <= 1.02f) {
+                    if (dragStarted) {
+                        currentDragController?.finishDrag(scope, currentOnDragDropAssign)
+                    } else if (dragArmed) {
+                        currentDragController?.cancelArmed()
+                    } else if (!holdTriggered && maxPointers == 1 && scale <= 1.02f) {
                         val vel = tracker.calculateVelocity()
                         val absX = abs(totalDx)
                         val absY = abs(totalDy)
@@ -265,19 +343,53 @@ fun ImageStageViewer(
                 subtitle = "Importiere Bilder im Dateimanager oder wechsle den Ordner."
             )
         } else {
-            AsyncImage(
-                model = Uri.parse(image.uriString),
-                contentDescription = image.name,
-                contentScale = ContentScale.Fit,
-                modifier = Modifier
-                    .fillMaxSize()
-                    .graphicsLayer {
-                        scaleX = scale
-                        scaleY = scale
-                        translationX = panOffset.x
-                        translationY = panOffset.y
+            val predecoded = remember(image.uriString) {
+                com.example.media.SwipeDeckPreDecoder.getPredecoded(image.uriString)
+            }
+            val stageCenter = stageCoords?.boundsInRoot()?.center ?: Offset.Zero
+            val moveDelta = if (directMoveActive && dragController != null) {
+                dragController.animCurrentPos - stageCenter
+            } else Offset.Zero
+            val moveScale = if (directMoveActive && dragController != null) dragController.animScale else scale
+            val moveAlpha = when {
+                hiddenForMoveCommit -> 0f
+                directMoveActive && dragController != null -> dragController.animAlpha.coerceIn(0f, 1f)
+                else -> 1f
+            }
+            val moveCornerDp = if (directMoveActive && dragController != null) {
+                (dragController.animCornerFraction * 28f).dp
+            } else 0.dp
+
+            val mediaModifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = moveScale
+                    scaleY = moveScale
+                    translationX = if (directMoveActive) moveDelta.x else panOffset.x
+                    translationY = if (directMoveActive) moveDelta.y else panOffset.y
+                    alpha = moveAlpha
+                    if (directMoveActive && moveCornerDp.value > 1f) {
+                        shape = RoundedCornerShape(moveCornerDp)
+                        clip = true
+                        shadowElevation = 24f
                     }
-            )
+                }
+
+            if (predecoded != null) {
+                androidx.compose.foundation.Image(
+                    bitmap = predecoded,
+                    contentDescription = image.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = mediaModifier
+                )
+            } else {
+                AsyncImage(
+                    model = Uri.parse(image.uriString),
+                    contentDescription = image.name,
+                    contentScale = ContentScale.Fit,
+                    modifier = mediaModifier
+                )
+            }
         }
 
         if (holdProgress > 0.05f) {
@@ -331,10 +443,14 @@ fun VideoStageViewer(
     onTapToggleBars: () -> Unit,
     onHoldForEditor: () -> Unit,
     onZoomChanged: (Boolean) -> Unit,
+    dragController: MediaDragToFloatingController? = null,
+    onDragDropAssign: (MediaFileEntity, MediaCollectionEntity, Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val magneticSlopPx = with(density) { 30.dp.toPx() }
 
     val curOnNext by rememberUpdatedState(onNext)
     val curOnPrev by rememberUpdatedState(onPrev)
@@ -344,12 +460,16 @@ fun VideoStageViewer(
     val curOnZoom by rememberUpdatedState(onZoomChanged)
     val curOnProgress by rememberUpdatedState(onProgressUpdate)
     val curOnCompleted by rememberUpdatedState(onVideoCompleted)
+    val curDragController by rememberUpdatedState(dragController)
+    val curOnDragDropAssign by rememberUpdatedState(onDragDropAssign)
+    val curVideo by rememberUpdatedState(video)
     val threshold by rememberUpdatedState(settings.swipeThresholdPx.toFloat())
     val maxZoom by rememberUpdatedState(settings.imageMaxZoom)
 
     var scale by remember(video?.id) { mutableFloatStateOf(1f) }
     var panOffset by remember(video?.id) { mutableStateOf(Offset.Zero) }
     var holdProgress by remember { mutableFloatStateOf(0f) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val isStoryboardClip = video?.uriString?.endsWith(".clip") == true
     var storyboardPosMs by remember(video?.id) { mutableLongStateOf(0L) }
@@ -433,30 +553,57 @@ fun VideoStageViewer(
         label = "kb_scale"
     )
 
+    val directMoveActive = dragController?.isDirectMoveControllingStage(video?.id) == true
+    val hiddenForMoveCommit = dragController?.isStageHiddenForMove(video?.id) == true
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color(0xFF04060A))
+            .onGloballyPositioned { stageCoords = it }
             .pointerInput(video?.id) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
                     var totalDx = 0f
                     var totalDy = 0f
                     var maxPointers = 1
                     var holdTriggered = false
                     var moved = false
+                    var dragArmed = false
+                    var dragStarted = false
 
                     val holdJob = scope.launch {
-                        val steps = 40
-                        val stepDelay = 2000L / steps
-                        for (i in 1..steps) {
-                            delay(stepDelay)
-                            if (moved || maxPointers > 1 || scale > 1.05f) {
+                        val startMs = System.currentTimeMillis()
+                        val editorHoldMs = 2000L
+                        val dragArmMs = 500L
+                        while (true) {
+                            delay(24L)
+                            if (moved || dragStarted || maxPointers > 1 || scale > 1.05f) {
                                 holdProgress = 0f
                                 return@launch
                             }
-                            if (i > 6) holdProgress = i.toFloat() / steps.toFloat()
+                            val elapsed = System.currentTimeMillis() - startMs
+                            if (elapsed >= dragArmMs && !dragArmed) {
+                                val media = curVideo
+                                val dc = curDragController
+                                if (media != null && dc != null) {
+                                    dragArmed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val coords = stageCoords
+                                    val rootPos = coords?.localToRoot(downPos) ?: downPos
+                                    val center = coords?.boundsInRoot()?.center
+                                        ?: Offset(size.width / 2f, size.height / 2f)
+                                    dc.armDrag(media, rootPos, center)
+                                }
+                            }
+                            if (elapsed >= 600L) {
+                                holdProgress = ((elapsed - dragArmMs).toFloat() / (editorHoldMs - dragArmMs).toFloat()).coerceIn(0f, 1f)
+                            }
+                            if (elapsed >= editorHoldMs) break
                         }
+                        dragArmed = false
+                        curDragController?.cancelArmed()
                         holdTriggered = true
                         holdProgress = 0f
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -469,11 +616,22 @@ fun VideoStageViewer(
                         if (pressed > maxPointers) maxPointers = pressed
                         if (pressed == 0) break
 
+                        if (dragStarted) {
+                            val ch = event.changes.firstOrNull() ?: continue
+                            val coords = stageCoords
+                            val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                            curDragController?.updateDrag(rootPos, magneticSlopPx)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                            continue
+                        }
+
                         if (pressed >= 2 || scale > 1.02f) {
                             val z = event.calculateZoom()
                             val p = event.calculatePan()
                             if (z != 1f || pressed >= 2) {
                                 moved = true
+                                dragArmed = false
+                                curDragController?.cancelArmed()
                                 holdJob.cancel()
                                 holdProgress = 0f
                                 val nextScale = (scale * z).coerceIn(1f, maxZoom)
@@ -494,6 +652,8 @@ fun VideoStageViewer(
                                 event.changes.forEach { if (it.positionChanged()) it.consume() }
                             } else if (scale > 1.02f) {
                                 moved = true
+                                dragArmed = false
+                                curDragController?.cancelArmed()
                                 holdJob.cancel()
                                 holdProgress = 0f
                                 val maxX = size.width * (scale - 1f) / 2f
@@ -509,7 +669,22 @@ fun VideoStageViewer(
                             val d = ch.position - ch.previousPosition
                             totalDx += d.x
                             totalDy += d.y
-                            if (hypot(totalDx, totalDy) > 22f) {
+                            val dist = hypot(totalDx, totalDy)
+                            if (dragArmed && dist > 10f) {
+                                dragStarted = true
+                                moved = true
+                                holdJob.cancel()
+                                holdProgress = 0f
+                                val media = curVideo
+                                val coords = stageCoords
+                                val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                                val center = coords?.boundsInRoot()?.center
+                                    ?: Offset(size.width / 2f, size.height / 2f)
+                                if (media != null) {
+                                    curDragController?.beginDragging(media, rootPos, center, magneticSlopPx)
+                                }
+                                ch.consume()
+                            } else if (!dragArmed && dist > 22f) {
                                 moved = true
                                 holdJob.cancel()
                                 holdProgress = 0f
@@ -520,7 +695,11 @@ fun VideoStageViewer(
                     holdJob.cancel()
                     holdProgress = 0f
 
-                    if (!holdTriggered && maxPointers == 1 && scale <= 1.02f) {
+                    if (dragStarted) {
+                        curDragController?.finishDrag(scope, curOnDragDropAssign)
+                    } else if (dragArmed) {
+                        curDragController?.cancelArmed()
+                    } else if (!holdTriggered && maxPointers == 1 && scale <= 1.02f) {
                         val absX = abs(totalDx)
                         val absY = abs(totalDy)
                         when {
@@ -539,13 +718,27 @@ fun VideoStageViewer(
             },
         contentAlignment = Alignment.Center
     ) {
+        val stageCenter = stageCoords?.boundsInRoot()?.center ?: Offset.Zero
+        val moveDelta = if (directMoveActive && dragController != null) {
+            dragController.animCurrentPos - stageCenter
+        } else Offset.Zero
+        val moveScale = if (directMoveActive && dragController != null) dragController.animScale else scale
+        val moveAlpha = when {
+            hiddenForMoveCommit -> 0f
+            directMoveActive && dragController != null -> dragController.animAlpha.coerceIn(0f, 1f)
+            else -> 1f
+        }
+        val moveCornerDp = if (directMoveActive && dragController != null) {
+            (dragController.animCornerFraction * 28f).dp
+        } else 0.dp
+
         if (video == null) {
             EmptyStagePlaceholder(
                 icon = Icons.Default.Videocam,
                 title = "Keine Videos geladen",
                 subtitle = "Importiere Videos oder öffne einen Ordner im Dateimanager."
             )
-        } else if (!isStoryboardClip) {
+        } else if (!isStoryboardClip && !directMoveActive && !hiddenForMoveCommit) {
             DisposableEffect(video.id) {
                 onDispose {
                     runCatching { videoViewRef?.stopPlayback() }
@@ -588,16 +781,22 @@ fun VideoStageViewer(
                     }
             )
         } else {
-            // Cinema storyboard video preview for bundled .clip files
+            // Storyboard clip OR smooth GPU-shrinking frame during Direct Move (avoids SurfaceView clipping artifacts)
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .graphicsLayer {
-                        val anim = if (isPlaying) kbScale else 1f
-                        scaleX = scale * anim
-                        scaleY = scale * anim
-                        translationX = panOffset.x
-                        translationY = panOffset.y
+                        val anim = if (isStoryboardClip && isPlaying && !directMoveActive) kbScale else 1f
+                        scaleX = moveScale * anim
+                        scaleY = moveScale * anim
+                        translationX = if (directMoveActive) moveDelta.x else panOffset.x
+                        translationY = if (directMoveActive) moveDelta.y else panOffset.y
+                        alpha = moveAlpha
+                        if (directMoveActive && moveCornerDp.value > 1f) {
+                            shape = RoundedCornerShape(moveCornerDp)
+                            clip = true
+                            shadowElevation = 24f
+                        }
                     }
             ) {
                 AsyncImage(
@@ -619,8 +818,26 @@ fun VideoStageViewer(
                             )
                         )
                 )
+                if (directMoveActive) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .size(64.dp)
+                            .clip(CircleShape)
+                            .background(Color.Black.copy(alpha = 0.52f))
+                            .border(1.5.dp, Color.White.copy(alpha = 0.7f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Videocam,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(30.dp)
+                        )
+                    }
+                }
             }
-            if (!isPlaying) {
+            if (!isPlaying && !directMoveActive && !hiddenForMoveCommit) {
                 Box(
                     modifier = Modifier
                         .size(72.dp)
@@ -661,17 +878,26 @@ fun NowPlayingStage(
     onOpenAudioEditor: () -> Unit,
     onSwapThumbnail: () -> Unit,
     onTapToggleBars: () -> Unit,
+    dragController: MediaDragToFloatingController? = null,
+    onDragDropAssign: (MediaFileEntity, MediaCollectionEntity, Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val magneticSlopPx = with(density) { 30.dp.toPx() }
+
     val curPrev by rememberUpdatedState(onPrevTrack)
     val curNext by rememberUpdatedState(onNextTrack)
     val curUp by rememberUpdatedState(onBackToList)
     val curEditor by rememberUpdatedState(onOpenAudioEditor)
     val curTap by rememberUpdatedState(onTapToggleBars)
+    val curDragController by rememberUpdatedState(dragController)
+    val curOnDragDropAssign by rememberUpdatedState(onDragDropAssign)
+    val curTrack by rememberUpdatedState(track)
     val threshold by rememberUpdatedState(settings.swipeThresholdPx.toFloat())
     var holdProgress by remember { mutableFloatStateOf(0f) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
 
     val waveAnim = rememberInfiniteTransition(label = "now_playing_wave")
     val phase by waveAnim.animateFloat(
@@ -682,31 +908,81 @@ fun NowPlayingStage(
     )
     val accent = MaterialTheme.colorScheme.primary
 
+    val directMoveActive = dragController?.isDirectMoveControllingStage(track?.id) == true
+    val hiddenForMoveCommit = dragController?.isStageHiddenForMove(track?.id) == true
+    val stageCenter = stageCoords?.boundsInRoot()?.center ?: Offset.Zero
+    val moveDelta = if (directMoveActive && dragController != null) {
+        dragController.animCurrentPos - stageCenter
+    } else Offset.Zero
+    val moveScale = if (directMoveActive && dragController != null) dragController.animScale else 1f
+    val moveAlpha = when {
+        hiddenForMoveCommit -> 0f
+        directMoveActive && dragController != null -> dragController.animAlpha.coerceIn(0f, 1f)
+        else -> 1f
+    }
+    val moveCornerDp = if (directMoveActive && dragController != null) {
+        (dragController.animCornerFraction * 28f).dp
+    } else 0.dp
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(Color(0xFF0E1320), Color(0xFF07090F), Color(0xFF0B0E17))
-                )
+            .then(
+                if (directMoveActive || hiddenForMoveCommit) {
+                    Modifier.background(Color(0xFF04060A))
+                } else {
+                    Modifier.background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xFF0E1320), Color(0xFF07090F), Color(0xFF0B0E17))
+                        )
+                    )
+                }
             )
+            .onGloballyPositioned { stageCoords = it }
             .pointerInput(track?.id) {
                 awaitEachGesture {
-                    awaitFirstDown(requireUnconsumed = false)
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val vt = androidx.compose.ui.input.pointer.util.VelocityTracker()
+                    vt.addPosition(down.uptimeMillis, down.position)
                     var dx = 0f
                     var dy = 0f
                     var moved = false
                     var holdDone = false
+                    var dragArmed = false
+                    var dragStarted = false
+
                     val job = scope.launch {
-                        val steps = 40
-                        for (i in 1..steps) {
-                            delay(50L)
-                            if (moved) {
+                        val startMs = System.currentTimeMillis()
+                        val editorHoldMs = 2000L
+                        val dragArmMs = 500L
+                        while (true) {
+                            delay(24L)
+                            if (moved || dragStarted) {
                                 holdProgress = 0f
                                 return@launch
                             }
-                            if (i > 6) holdProgress = i.toFloat() / steps.toFloat()
+                            val elapsed = System.currentTimeMillis() - startMs
+                            if (elapsed >= dragArmMs && !dragArmed) {
+                                val media = curTrack
+                                val dc = curDragController
+                                if (media != null && dc != null) {
+                                    dragArmed = true
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    val coords = stageCoords
+                                    val rootPos = coords?.localToRoot(downPos) ?: downPos
+                                    val center = coords?.boundsInRoot()?.center
+                                        ?: Offset(size.width / 2f, size.height / 2f)
+                                    dc.armDrag(media, rootPos, center)
+                                }
+                            }
+                            if (elapsed >= 600L) {
+                                holdProgress = ((elapsed - dragArmMs).toFloat() / (editorHoldMs - dragArmMs).toFloat()).coerceIn(0f, 1f)
+                            }
+                            if (elapsed >= editorHoldMs) break
                         }
+                        dragArmed = false
+                        curDragController?.cancelArmed()
                         holdDone = true
                         holdProgress = 0f
                         haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -716,10 +992,35 @@ fun NowPlayingStage(
                         val ev = awaitPointerEvent()
                         if (ev.changes.none { it.pressed }) break
                         val ch = ev.changes.firstOrNull() ?: continue
+                        vt.addPosition(ch.uptimeMillis, ch.position)
+
+                        if (dragStarted) {
+                            val coords = stageCoords
+                            val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                            curDragController?.updateDrag(rootPos, magneticSlopPx)
+                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                            continue
+                        }
+
                         val delta = ch.position - ch.previousPosition
                         dx += delta.x
                         dy += delta.y
-                        if (hypot(dx, dy) > 22f) {
+                        val dist = hypot(dx, dy)
+                        if (dragArmed && dist > 10f) {
+                            dragStarted = true
+                            moved = true
+                            job.cancel()
+                            holdProgress = 0f
+                            val media = curTrack
+                            val coords = stageCoords
+                            val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                            val center = coords?.boundsInRoot()?.center
+                                ?: Offset(size.width / 2f, size.height / 2f)
+                            if (media != null) {
+                                curDragController?.beginDragging(media, rootPos, center, magneticSlopPx)
+                            }
+                            ch.consume()
+                        } else if (!dragArmed && dist > 22f) {
                             moved = true
                             job.cancel()
                             holdProgress = 0f
@@ -727,12 +1028,19 @@ fun NowPlayingStage(
                     }
                     job.cancel()
                     holdProgress = 0f
-                    if (!holdDone) {
+                    if (dragStarted) {
+                        curDragController?.finishDrag(scope, curOnDragDropAssign)
+                    } else if (dragArmed) {
+                        curDragController?.cancelArmed()
+                    } else if (!holdDone) {
+                        val vel = vt.calculateVelocity()
                         val ax = abs(dx)
                         val ay = abs(dy)
+                        val fastV = abs(vel.y) > 720f && ay > 32f
+                        val fastH = abs(vel.x) > 720f && ax > 32f
                         when {
-                            ax > threshold && ax > ay * 1.15f -> if (dx < 0f) curNext() else curPrev()
-                            ay > threshold && ay > ax * 1.15f -> if (dy < 0f) curUp() else curEditor()
+                            (ax > threshold || fastH) && ax > ay * 1.15f -> if (dx < 0f) curNext() else curPrev()
+                            (ay > threshold || fastV) && ay > ax * 1.15f -> if (dy < 0f) curUp() else curEditor()
                             !moved -> curTap()
                         }
                     }
@@ -750,6 +1058,22 @@ fun NowPlayingStage(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .graphicsLayer {
+                        scaleX = moveScale
+                        scaleY = moveScale
+                        translationX = moveDelta.x
+                        translationY = moveDelta.y
+                        alpha = moveAlpha
+                        if (directMoveActive && moveCornerDp.value > 1f) {
+                            shape = RoundedCornerShape(moveCornerDp)
+                            clip = true
+                            shadowElevation = 24f
+                        }
+                    }
+                    .then(
+                        if (directMoveActive) Modifier.background(Color(0xFF0E1320))
+                        else Modifier
+                    )
                     .padding(horizontal = 28.dp, vertical = 96.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
@@ -837,7 +1161,7 @@ fun NowPlayingStage(
                 )
                 Spacer(Modifier.height(10.dp))
                 Text(
-                    text = "↑ Trackliste  ·  ↓ Trim-Editor  ·  ← → Track wechseln",
+                    text = "↓ Song-Editor  ·  ↑ Zurück  ·  ← → Track  ·  0,5s Drag",
                     style = MaterialTheme.typography.labelSmall,
                     color = accent.copy(alpha = 0.75f)
                 )
@@ -852,79 +1176,118 @@ fun NowPlayingStage(
 
 /**
  * Einheit B — Transparent Text Overlay floating cleanly over live Image or Video.
- * Default 50% opacity (user configurable). Horizontal swipe from center->edge closes overlay
- * WITHOUT flipping the underlying image/video (fixes B1!).
+ * Supports:
+ * - Center-Swipe Focus (`centerSwipeFocused`): moves vertical text flipping (↑/↓) from the
+ *   side edge right onto the center of the card so Floating Buttons stay hidden while swiping!
+ * - Horizontal center->edge swipe closes overlay cleanly without flipping underlying image/video.
+ * - 0.5s hold + drag: activates Drag-and-Drop onto Floating Buttons (the ONLY time Floating Buttons appear in Text Mode!).
+ * - 2.0s still hold: opens Text Editor.
  */
 @Composable
 fun TransparentTextOverlay(
     textFile: MediaFileEntity?,
     indexLabel: String,
     settings: AppSettings,
+    centerSwipeFocused: Boolean = true,
+    onToggleCenterSwipeFocus: () -> Unit = {},
+    onNextText: () -> Unit = {},
+    onPrevText: () -> Unit = {},
+    onSaveInlineText: (MediaFileEntity, String) -> Unit = { _, _ -> },
+    onUpdateSettings: ((AppSettings) -> AppSettings) -> Unit = {},
     onEditClick: () -> Unit,
     onOpenTextList: () -> Unit,
     onCloseOverlay: () -> Unit,
+    dragController: MediaDragToFloatingController? = null,
+    onDragDropAssign: (MediaFileEntity, MediaCollectionEntity, Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val magneticSlopPx = with(density) { 30.dp.toPx() }
+
     val curEdit by rememberUpdatedState(onEditClick)
     val curClose by rememberUpdatedState(onCloseOverlay)
+    val curNextText by rememberUpdatedState(onNextText)
+    val curPrevText by rememberUpdatedState(onPrevText)
+    val curCenterFocus by rememberUpdatedState(centerSwipeFocused)
+    val curDragController by rememberUpdatedState(dragController)
+    val curOnDragDropAssign by rememberUpdatedState(onDragDropAssign)
+    val curTextFile by rememberUpdatedState(textFile)
     val threshold by rememberUpdatedState(settings.swipeThresholdPx.toFloat())
+
+    var isInlineEditing by remember(textFile?.id) { mutableStateOf(false) }
+    var draftText by remember(textFile?.id, textFile?.textPreview) {
+        mutableStateOf(textFile?.textPreview ?: "")
+    }
+    var showTransparencyControls by remember { mutableStateOf(false) }
+    var textOpacity by remember { mutableFloatStateOf(1.0f) }
+    var backdropDimAlpha by remember { mutableFloatStateOf(0.14f) }
 
     val bgBaseColor = when (settings.textBgColorIndex) {
         1 -> Color(0xFF1F1B15) // Warm Paper Dark
         2 -> Color(0xFF231A10) // Sepia Glass
         3 -> Color(0xFF0E172A) // Midnight Blue
+        4 -> Color(0xFF000000) // Pure Glass Black
         else -> Color(0xFF0B0E16) // Obsidian
     }
-    val cardAlpha = if (settings.textKeepBackground) settings.textFieldAlpha else 0.96f
-    var dragAccumX by remember { mutableFloatStateOf(0f) }
+    val cardAlpha = if (settings.textKeepBackground) settings.textFieldAlpha.coerceIn(0f, 1f) else 0.96f
     var holdProgress by remember { mutableFloatStateOf(0f) }
+    var stageCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    val directMoveActive = dragController?.isDirectMoveControllingStage(textFile?.id) == true
+    val hiddenForMoveCommit = dragController?.isStageHiddenForMove(textFile?.id) == true
+    val stageCenter = stageCoords?.boundsInRoot()?.center ?: Offset.Zero
+    val moveDelta = if (directMoveActive && dragController != null) {
+        dragController.animCurrentPos - stageCenter
+    } else Offset.Zero
+    val moveScale = if (directMoveActive && dragController != null) dragController.animScale else 1f
+    val moveAlpha = when {
+        hiddenForMoveCommit -> 0f
+        directMoveActive && dragController != null -> dragController.animAlpha.coerceIn(0f, 1f)
+        else -> 1f
+    }
+    val accent = MaterialTheme.colorScheme.primary
 
     Box(
         modifier = modifier
             .fillMaxSize()
+            .onGloballyPositioned { stageCoords = it }
             .then(
-                if (!settings.textKeepBackground) Modifier.background(Color(0xFF090B10))
-                else Modifier.background(Color.Black.copy(alpha = 0.14f))
+                when {
+                    directMoveActive || hiddenForMoveCommit -> Modifier.background(Color(0xFF04060A))
+                    !settings.textKeepBackground -> Modifier.background(Color(0xFF090B10))
+                    else -> Modifier.background(Color.Black.copy(alpha = backdropDimAlpha.coerceIn(0f, 0.75f)))
+                }
             )
-            .pointerInput(textFile?.id) {
-                detectHorizontalDragGestures(
-                    onDragStart = { dragAccumX = 0f },
-                    onDragEnd = {
-                        // Horizontal center -> edge swipe closes text overlay cleanly
-                        if (abs(dragAccumX) > threshold * 0.85f) {
-                            curClose()
-                        }
-                        dragAccumX = 0f
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        dragAccumX += dragAmount
-                    }
-                )
-            }
             .padding(horizontal = 20.dp, vertical = 88.dp),
         contentAlignment = Alignment.Center
     ) {
         Surface(
             modifier = Modifier
                 .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = moveScale
+                    scaleY = moveScale
+                    translationX = moveDelta.x
+                    translationY = moveDelta.y
+                    alpha = moveAlpha
+                }
                 .border(
                     width = 1.dp,
-                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                    color = accent.copy(alpha = (0.18f + cardAlpha * 0.4f).coerceIn(0.18f, 0.65f)),
                     shape = RoundedCornerShape(settings.cornerRadiusDp.dp)
                 ),
             shape = RoundedCornerShape(settings.cornerRadiusDp.dp),
             color = bgBaseColor.copy(alpha = cardAlpha)
         ) {
             Column(modifier = Modifier.fillMaxSize()) {
-                // Header strip with inline edit, list, and close
+                // Header strip with Transparency Tuner, Center-Swipe Focus pill, Inline Edit, List, and Close
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(Color.Black.copy(alpha = 0.25f))
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .background(Color.Black.copy(alpha = (0.18f + cardAlpha * 0.25f).coerceIn(0.18f, 0.55f)))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
@@ -932,15 +1295,74 @@ fun TransparentTextOverlay(
                             text = textFile?.name ?: "Kein Textdokument",
                             style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
-                            color = Color.White,
+                            color = Color.White.copy(alpha = textOpacity.coerceIn(0.45f, 1f)),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = "$indexLabel · Rand ↑↓ blättern · ←→ schließen",
+                            text = when {
+                                isInlineEditing -> "Transparent-Bearbeitung · Tippe ✓ zum Speichern"
+                                centerSwipeFocused -> "$indexLabel · Mitte ↑↓ · 0,5s Drag"
+                                else -> "$indexLabel · Rand ↑↓ · Scroll · 0,5s Drag"
+                            },
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
+                            color = accent,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
+                    }
+                    if (!isInlineEditing) {
+                        Surface(
+                            onClick = onToggleCenterSwipeFocus,
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (centerSwipeFocused) accent.copy(alpha = 0.24f) else Color.White.copy(alpha = 0.08f),
+                            modifier = Modifier
+                                .padding(end = 2.dp)
+                                .border(
+                                    1.dp,
+                                    if (centerSwipeFocused) accent.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.22f),
+                                    RoundedCornerShape(10.dp)
+                                )
+                                .testTag("text_overlay_center_swipe_toggle")
+                        ) {
+                            Text(
+                                text = if (centerSwipeFocused) "Mitte" else "Scroll",
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = if (centerSwipeFocused) accent else Color.White,
+                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = { showTransparencyControls = !showTransparencyControls },
+                        modifier = Modifier.testTag("text_overlay_transparency_btn")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Transparenz & Stil einstellen",
+                            tint = if (showTransparencyControls) accent else Color.White
+                        )
+                    }
+                    if (textFile != null) {
+                        IconButton(
+                            onClick = {
+                                if (isInlineEditing) {
+                                    onSaveInlineText(textFile, draftText)
+                                    isInlineEditing = false
+                                } else {
+                                    draftText = textFile.textPreview
+                                    isInlineEditing = true
+                                }
+                            },
+                            modifier = Modifier.testTag("text_overlay_edit_btn")
+                        ) {
+                            Icon(
+                                imageVector = if (isInlineEditing) Icons.Default.Check else Icons.Default.Edit,
+                                contentDescription = if (isInlineEditing) "Transparent-Text speichern" else "Transparent bearbeiten",
+                                tint = accent
+                            )
+                        }
                     }
                     IconButton(
                         onClick = onOpenTextList,
@@ -951,18 +1373,6 @@ fun TransparentTextOverlay(
                             contentDescription = "Textliste",
                             tint = Color.White
                         )
-                    }
-                    if (textFile != null) {
-                        IconButton(
-                            onClick = onEditClick,
-                            modifier = Modifier.testTag("text_overlay_edit_btn")
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Edit,
-                                contentDescription = "Text bearbeiten",
-                                tint = MaterialTheme.colorScheme.primary
-                            )
-                        }
                     }
                     IconButton(
                         onClick = onCloseOverlay,
@@ -976,84 +1386,377 @@ fun TransparentTextOverlay(
                     }
                 }
 
-                // Scrollable reading body with 2s hold to edit
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .pointerInput(textFile?.id) {
-                            awaitEachGesture {
-                                awaitFirstDown(requireUnconsumed = false)
-                                var moved = false
-                                val job = scope.launch {
-                                    val steps = 36
-                                    for (i in 1..steps) {
-                                        delay(55L)
-                                        if (moved) {
-                                            holdProgress = 0f
-                                            return@launch
-                                        }
-                                        if (i > 6) holdProgress = i.toFloat() / steps.toFloat()
-                                    }
-                                    holdProgress = 0f
-                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    if (textFile != null) curEdit()
-                                }
-                                while (true) {
-                                    val ev = awaitPointerEvent()
-                                    if (ev.changes.none { it.pressed }) break
-                                    val ch = ev.changes.firstOrNull() ?: continue
-                                    val d = ch.position - ch.previousPosition
-                                    if (hypot(d.x, d.y) > 16f) {
-                                        moved = true
-                                        job.cancel()
-                                        holdProgress = 0f
-                                    }
-                                }
-                                job.cancel()
-                                holdProgress = 0f
-                            }
-                        }
-                ) {
-                    val lines = remember(textFile?.textPreview) {
-                        (textFile?.textPreview ?: "Tippe im Dateimanager auf + Notiz, um Texte anzulegen.").lines()
-                    }
+                // Live Customizable Transparency & Visual Controls Drawer (works during Reading AND Inline Editing!)
+                if (showTransparencyControls) {
                     Column(
                         modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(rememberScrollState())
-                            .padding(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                            .fillMaxWidth()
+                            .background(Color(0xFF0A0E18).copy(alpha = 0.86f))
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        lines.forEach { line ->
-                            val isHeading = line.trimStart().startsWith("#") ||
-                                line.trimStart().startsWith("SZENE") ||
-                                line.trimStart().startsWith("PACKLISTE")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
                             Text(
-                                text = line.ifEmpty { " " },
-                                style = if (isHeading) {
-                                    MaterialTheme.typography.titleMedium.copy(
-                                        fontSize = (17f * settings.fontScale).sp,
-                                        fontWeight = FontWeight.Bold,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                } else {
-                                    MaterialTheme.typography.bodyLarge.copy(
-                                        fontSize = (15f * settings.fontScale).sp,
-                                        lineHeight = (22f * settings.fontScale).sp,
-                                        color = Color(0xFFF3F6FC)
-                                    )
+                                text = "Feld-Transparenz: ${(settings.textFieldAlpha * 100).toInt()}%",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White
+                            )
+                            Surface(
+                                onClick = {
+                                    onUpdateSettings { it.copy(textKeepBackground = !it.textKeepBackground) }
+                                },
+                                shape = RoundedCornerShape(8.dp),
+                                color = if (settings.textKeepBackground) accent.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.10f),
+                                modifier = Modifier
+                                    .border(1.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(8.dp))
+                                    .testTag("text_overlay_keep_bg_toggle")
+                            ) {
+                                Text(
+                                    text = if (settings.textKeepBackground) "Über Medium" else "Vollbild-Deckend",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                    color = Color.White,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        Slider(
+                            value = settings.textFieldAlpha.coerceIn(0f, 1f),
+                            onValueChange = { alpha ->
+                                onUpdateSettings { it.copy(textFieldAlpha = alpha, textKeepBackground = true) }
+                            },
+                            valueRange = 0f..1f,
+                            modifier = Modifier.testTag("text_overlay_alpha_slider")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Text-Deckkraft: ${(textOpacity * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                                Slider(
+                                    value = textOpacity,
+                                    onValueChange = { textOpacity = it },
+                                    valueRange = 0.35f..1.0f,
+                                    modifier = Modifier.testTag("text_overlay_text_opacity_slider")
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Medium abdunkeln: ${(backdropDimAlpha * 100).toInt()}%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.85f)
+                                )
+                                Slider(
+                                    value = backdropDimAlpha,
+                                    onValueChange = { backdropDimAlpha = it },
+                                    valueRange = 0f..0.75f,
+                                    modifier = Modifier.testTag("text_overlay_backdrop_dim_slider")
+                                )
+                            }
+                        }
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Schrift: ${String.format("%.2f", settings.fontScale)}×",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.85f)
+                            )
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                listOf(
+                                    0 to "Obsidian",
+                                    1 to "Warm",
+                                    2 to "Sepia",
+                                    3 to "Nacht",
+                                    4 to "Glas"
+                                ).forEach { (idx, lbl) ->
+                                    val selected = settings.textBgColorIndex == idx
+                                    Surface(
+                                        onClick = {
+                                            onUpdateSettings {
+                                                if (idx == 4) {
+                                                    it.copy(textBgColorIndex = 4, textFieldAlpha = 0.08f, textKeepBackground = true)
+                                                } else {
+                                                    it.copy(textBgColorIndex = idx)
+                                                }
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (selected) accent.copy(alpha = 0.28f) else Color.White.copy(alpha = 0.08f),
+                                        modifier = Modifier.border(
+                                            1.dp,
+                                            if (selected) accent else Color.White.copy(alpha = 0.2f),
+                                            RoundedCornerShape(8.dp)
+                                        )
+                                    ) {
+                                        Text(
+                                            text = lbl,
+                                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                            color = Color.White,
+                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                                        )
+                                    }
                                 }
+                            }
+                        }
+                        Slider(
+                            value = settings.fontScale.coerceIn(0.75f, 1.8f),
+                            onValueChange = { fs -> onUpdateSettings { it.copy(fontScale = fs) } },
+                            valueRange = 0.75f..1.8f,
+                            modifier = Modifier.testTag("text_overlay_font_scale_slider")
+                        )
+                    }
+                }
+
+                if (isInlineEditing && textFile != null) {
+                    // Direct Inline Transparent Editor over the live Image / Video!
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(18.dp)
+                        ) {
+                            BasicTextField(
+                                value = draftText,
+                                onValueChange = { draftText = it },
+                                textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                    fontSize = (15f * settings.fontScale).sp,
+                                    lineHeight = (22f * settings.fontScale).sp,
+                                    color = Color(0xFFF3F6FC).copy(alpha = textOpacity.coerceIn(0.35f, 1f))
+                                ),
+                                cursorBrush = SolidColor(accent),
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .testTag("text_overlay_inline_editor_field")
                             )
                         }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Color.Black.copy(alpha = 0.34f))
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            TextButton(
+                                onClick = {
+                                    draftText = textFile.textPreview
+                                    isInlineEditing = false
+                                },
+                                modifier = Modifier.testTag("text_overlay_inline_cancel")
+                            ) {
+                                Text("Abbrechen", color = Color.White.copy(alpha = 0.8f))
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TextButton(
+                                    onClick = {
+                                        onSaveInlineText(textFile, draftText)
+                                        isInlineEditing = false
+                                        onEditClick()
+                                    },
+                                    modifier = Modifier.testTag("text_overlay_open_pro_editor")
+                                ) {
+                                    Text("Pro-Editor", color = accent)
+                                }
+                                FilledTonalButton(
+                                    onClick = {
+                                        onSaveInlineText(textFile, draftText)
+                                        isInlineEditing = false
+                                    },
+                                    modifier = Modifier.testTag("text_overlay_inline_save")
+                                ) {
+                                    Icon(Icons.Default.Check, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Speichern")
+                                }
+                            }
+                        }
                     }
+                } else {
+                    // Body: supports Center-Focused Text Swipe (↑↓ flip, ←→ close), 0.5s Drag-and-Drop, and 2.0s hold -> Inline Transparent Edit
+                    val scrollState = rememberScrollState()
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .pointerInput(textFile?.id, centerSwipeFocused) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    val downPos = down.position
+                                    var totalDx = 0f
+                                    var totalDy = 0f
+                                    var moved = false
+                                    var holdTriggered = false
+                                    var dragArmed = false
+                                    var dragStarted = false
 
-                    if (holdProgress > 0.05f) {
-                        HoldEditorRing(
-                            progress = holdProgress,
-                            label = "Bearbeiten",
-                            modifier = Modifier.align(Alignment.Center)
-                        )
+                                    val job = scope.launch {
+                                        val startMs = System.currentTimeMillis()
+                                        val editorHoldMs = 2000L
+                                        val dragArmMs = 500L
+                                        while (true) {
+                                            delay(24L)
+                                            if (moved || dragStarted) {
+                                                holdProgress = 0f
+                                                return@launch
+                                            }
+                                            val elapsed = System.currentTimeMillis() - startMs
+                                            if (elapsed >= dragArmMs && !dragArmed) {
+                                                val media = curTextFile
+                                                val dc = curDragController
+                                                if (media != null && dc != null) {
+                                                    dragArmed = true
+                                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    val coords = stageCoords
+                                                    val rootPos = coords?.localToRoot(downPos) ?: downPos
+                                                    val center = coords?.boundsInRoot()?.center
+                                                        ?: Offset(size.width / 2f, size.height / 2f)
+                                                    dc.armDrag(media, rootPos, center)
+                                                }
+                                            }
+                                            if (elapsed >= 600L) {
+                                                holdProgress = ((elapsed - dragArmMs).toFloat() / (editorHoldMs - dragArmMs).toFloat()).coerceIn(0f, 1f)
+                                            }
+                                            if (elapsed >= editorHoldMs) break
+                                        }
+                                        dragArmed = false
+                                        curDragController?.cancelArmed()
+                                        holdTriggered = true
+                                        holdProgress = 0f
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        val tf = curTextFile
+                                        if (tf != null) {
+                                            draftText = tf.textPreview
+                                            isInlineEditing = true
+                                        } else {
+                                            curEdit()
+                                        }
+                                    }
+
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        if (ev.changes.none { it.pressed }) break
+                                        val ch = ev.changes.firstOrNull() ?: continue
+
+                                        if (dragStarted) {
+                                            val coords = stageCoords
+                                            val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                                            curDragController?.updateDrag(rootPos, magneticSlopPx)
+                                            ev.changes.forEach { if (it.positionChanged()) it.consume() }
+                                            continue
+                                        }
+
+                                        val d = ch.position - ch.previousPosition
+                                        totalDx += d.x
+                                        totalDy += d.y
+                                        val dist = hypot(totalDx, totalDy)
+                                        if (dragArmed && dist > 10f) {
+                                            dragStarted = true
+                                            moved = true
+                                            job.cancel()
+                                            holdProgress = 0f
+                                            val media = curTextFile
+                                            val coords = stageCoords
+                                            val rootPos = coords?.localToRoot(ch.position) ?: ch.position
+                                            val center = coords?.boundsInRoot()?.center
+                                                ?: Offset(size.width / 2f, size.height / 2f)
+                                            if (media != null) {
+                                                curDragController?.beginDragging(media, rootPos, center, magneticSlopPx)
+                                            }
+                                            ch.consume()
+                                        } else if (!dragArmed && dist > 18f) {
+                                            moved = true
+                                            job.cancel()
+                                            holdProgress = 0f
+                                            // Consume swipes in Center-Swipe Focus mode (and horizontal close swipes)
+                                            if (curCenterFocus || abs(totalDx) > abs(totalDy) * 1.15f) {
+                                                ch.consume()
+                                            }
+                                        }
+                                    }
+
+                                    job.cancel()
+                                    holdProgress = 0f
+
+                                    if (dragStarted) {
+                                        curDragController?.finishDrag(scope, curOnDragDropAssign)
+                                    } else if (dragArmed) {
+                                        curDragController?.cancelArmed()
+                                    } else if (!holdTriggered) {
+                                        val ax = abs(totalDx)
+                                        val ay = abs(totalDy)
+                                        when {
+                                            // Center-focused vertical swipe flips texts cleanly without touching side edge!
+                                            curCenterFocus && ay > threshold * 0.72f && ay > ax * 1.1f -> {
+                                                if (totalDy < 0f) curNextText() else curPrevText()
+                                            }
+                                            // Horizontal swipe closes text overlay cleanly
+                                            ax > threshold * 0.85f && ax > ay * 1.15f -> {
+                                                curClose()
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                    ) {
+                        val lines = remember(textFile?.textPreview) {
+                            (textFile?.textPreview ?: "Tippe im Dateimanager auf + Notiz, um Texte anzulegen.").lines()
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .then(if (centerSwipeFocused) Modifier else Modifier.verticalScroll(scrollState))
+                                .padding(18.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            lines.forEach { line ->
+                                val isHeading = line.trimStart().startsWith("#") ||
+                                    line.trimStart().startsWith("SZENE") ||
+                                    line.trimStart().startsWith("PACKLISTE")
+                                Text(
+                                    text = line.ifEmpty { " " },
+                                    style = if (isHeading) {
+                                        MaterialTheme.typography.titleMedium.copy(
+                                            fontSize = (17f * settings.fontScale).sp,
+                                            fontWeight = FontWeight.Bold,
+                                            color = accent.copy(alpha = textOpacity.coerceIn(0.35f, 1f))
+                                        )
+                                    } else {
+                                        MaterialTheme.typography.bodyLarge.copy(
+                                            fontSize = (15f * settings.fontScale).sp,
+                                            lineHeight = (22f * settings.fontScale).sp,
+                                            color = Color(0xFFF3F6FC).copy(alpha = textOpacity.coerceIn(0.35f, 1f))
+                                        )
+                                    }
+                                )
+                            }
+                        }
+
+                        if (holdProgress > 0.05f) {
+                            HoldEditorRing(
+                                progress = holdProgress,
+                                label = "Transparent bearbeiten",
+                                modifier = Modifier.align(Alignment.Center)
+                            )
+                        }
                     }
                 }
             }
@@ -1079,6 +1782,7 @@ fun TextEdgeStrip(
     onTwoFingerList: () -> Unit,
     onEdgeInward: () -> Unit,
     onEdgeBackClose: () -> Unit,
+    onFocusTextCenterSwipe: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val curUp by rememberUpdatedState(onVerticalSwipeUp)
@@ -1086,6 +1790,7 @@ fun TextEdgeStrip(
     val curList by rememberUpdatedState(onTwoFingerList)
     val curInward by rememberUpdatedState(onEdgeInward)
     val curClose by rememberUpdatedState(onEdgeBackClose)
+    val curFocusCenter by rememberUpdatedState(onFocusTextCenterSwipe)
     val curOverlay by rememberUpdatedState(textOverlayOpen)
     val curTwoFinger by rememberUpdatedState(twoFingerEnabled)
     val curExclude by rememberUpdatedState(excludeSystemGesture)
@@ -1124,7 +1829,7 @@ fun TextEdgeStrip(
                             val d = ch.position - ch.previousPosition
                             totalDx += d.x
                             totalDy += d.y
-                            if (abs(totalDy) > 18f || (curExclude && abs(totalDx) > 18f)) {
+                            if (abs(totalDy) > 18f || (curExclude && abs(totalDx) > 18f) || (curOverlay && abs(totalDx) > 18f)) {
                                 ch.consume()
                             }
                         }
@@ -1137,6 +1842,10 @@ fun TextEdgeStrip(
                         when {
                             ay > threshold * 0.7f && ay > ax * 1.1f -> {
                                 if (totalDy < 0f) curUp() else curDown()
+                            }
+                            // In Text Mode: pulling from side edge inward toward center focuses Center Text Swipe!
+                            curOverlay && inward > threshold * 0.55f && ax > ay * 1.1f -> {
+                                curFocusCenter()
                             }
                             curExclude && inward > threshold * 0.7f && ax > ay * 1.1f -> {
                                 curInward()
@@ -1171,26 +1880,46 @@ private fun HoldEditorRing(
     label: String,
     modifier: Modifier = Modifier
 ) {
+    val accent = MaterialTheme.colorScheme.primary
+    val clamped = progress.coerceIn(0f, 1f)
+    val remainingSec = ((1f - clamped) * 1.5f).coerceAtLeast(0f)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(20.dp),
-        color = Color.Black.copy(alpha = 0.75f)
+        shape = RoundedCornerShape(24.dp),
+        color = Color(0xFF0A101E).copy(alpha = 0.88f),
+        border = BorderStroke(1.3.dp, accent.copy(alpha = 0.65f)),
+        shadowElevation = 18.dp
     ) {
         Column(
-            modifier = Modifier.padding(horizontal = 20.dp, vertical = 14.dp),
+            modifier = Modifier.padding(horizontal = 24.dp, vertical = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            CircularProgressIndicator(
-                progress = { progress.coerceIn(0f, 1f) },
-                modifier = Modifier.size(44.dp),
-                color = MaterialTheme.colorScheme.primary,
-                strokeWidth = 4.dp
-            )
-            Spacer(Modifier.height(8.dp))
+            Box(contentAlignment = Alignment.Center) {
+                CircularProgressIndicator(
+                    progress = { clamped },
+                    modifier = Modifier.size(52.dp),
+                    color = accent,
+                    trackColor = accent.copy(alpha = 0.16f),
+                    strokeWidth = 4.5.dp
+                )
+                Text(
+                    text = String.format(java.util.Locale.GERMAN, "%.1fs", remainingSec),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = Color.White
+                )
+            }
+            Spacer(Modifier.height(10.dp))
             Text(
                 text = label,
-                style = MaterialTheme.typography.labelMedium,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.Bold,
                 color = Color.White
+            )
+            Text(
+                text = "2s halten zum Öffnen",
+                style = MaterialTheme.typography.labelSmall,
+                color = accent.copy(alpha = 0.85f)
             )
         }
     }
@@ -1202,30 +1931,52 @@ private fun EmptyStagePlaceholder(
     title: String,
     subtitle: String
 ) {
-    Column(
-        modifier = Modifier.padding(32.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center
+    val accent = MaterialTheme.colorScheme.primary
+    Surface(
+        shape = RoundedCornerShape(26.dp),
+        color = Color(0xFF0C1222).copy(alpha = 0.82f),
+        border = BorderStroke(1.dp, accent.copy(alpha = 0.25f)),
+        modifier = Modifier.padding(horizontal = 28.dp)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.75f),
-            modifier = Modifier.size(56.dp)
-        )
-        Spacer(Modifier.height(14.dp))
-        Text(
-            text = title,
-            style = MaterialTheme.typography.titleMedium,
-            color = Color.White,
-            fontWeight = FontWeight.Bold
-        )
-        Spacer(Modifier.height(6.dp))
-        Text(
-            text = subtitle,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            textAlign = TextAlign.Center
-        )
+        Column(
+            modifier = Modifier.padding(horizontal = 28.dp, vertical = 30.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(72.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            listOf(accent.copy(alpha = 0.26f), accent.copy(alpha = 0.05f))
+                        )
+                    )
+                    .border(1.2.dp, accent.copy(alpha = 0.50f), CircleShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(34.dp)
+                )
+            }
+            Spacer(Modifier.height(16.dp))
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = Color.White,
+                fontWeight = FontWeight.Bold,
+                textAlign = TextAlign.Center
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = Color(0xFF9FB0C9),
+                textAlign = TextAlign.Center
+            )
+        }
     }
 }

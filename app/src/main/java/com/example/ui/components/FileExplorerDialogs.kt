@@ -433,15 +433,35 @@ fun ExplorerQuickSettingsDialog(
                 modifier = Modifier.verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Text("Raster-Spalten (Grid)", style = MaterialTheme.typography.labelLarge, color = Color.White)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(2, 3, 4).forEach { cols ->
+                Text("Galerie-Spalten (1–6 · auch per Pinch-Zoom)", style = MaterialTheme.typography.labelLarge, color = Color.White)
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    (1..6).forEach { cols ->
                         FilterChip(
                             selected = settings.fmGridColumns == cols,
                             onClick = { onUpdateSettings { it.copy(fmGridColumns = cols) } },
-                            label = { Text("$cols Spalten") }
+                            label = { Text("${cols}×") }
                         )
                     }
+                }
+                Text("Kachel-Format", style = MaterialTheme.typography.labelMedium, color = Color(0xFFCBD5E1))
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    listOf(3 to "Original-Profil", 0 to "1:1 Quadrat", 1 to "4:5 Hoch", 2 to "16:9 Breit").forEach { (mode, lbl) ->
+                        FilterChip(
+                            selected = settings.fmGridAspectMode == mode,
+                            onClick = { onUpdateSettings { it.copy(fmGridAspectMode = mode) } },
+                            label = { Text(lbl) }
+                        )
+                    }
+                }
+
+                ExplorerSwitchRow("Auto-Floating-Presets im Explorer", settings.explorerAutoFloatingPresets) { v ->
+                    onUpdateSettings { it.copy(explorerAutoFloatingPresets = v) }
                 }
 
                 ExplorerSwitchRow("Ordner immer oben", settings.fmFoldersFirst) { v ->

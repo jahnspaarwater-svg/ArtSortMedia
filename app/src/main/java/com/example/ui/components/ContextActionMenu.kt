@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.SwapHoriz
 import androidx.compose.material.icons.filled.Tag
 import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material.icons.filled.Videocam
@@ -132,8 +133,11 @@ fun Modifier.twoFingerContextMenu(
     enabled: Boolean,
     onTrigger: (Offset) -> Unit
 ): Modifier = composed {
+    val runtimeCfg = LocalStudioRuntimeConfig.current
     val curEnabled by rememberUpdatedState(enabled)
     val curTrigger by rememberUpdatedState(onTrigger)
+    val curTapWindowMs by rememberUpdatedState(runtimeCfg.twoFingerTapWindowMs.toLong())
+    val curHapticEnabled by rememberUpdatedState(runtimeCfg.hapticFeedbackEnabled)
     val haptic = LocalHapticFeedback.current
     val maxDriftPx = with(LocalDensity.current) { 28.dp.toPx() }
 
@@ -160,7 +164,9 @@ fun Modifier.twoFingerContextMenu(
                 if (event.buttons.isSecondaryPressed && !secondaryDown) {
                     secondaryDown = true
                     val pos = event.changes.firstOrNull()?.position ?: Offset.Zero
-                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    if (curHapticEnabled) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    }
                     curTrigger(pos)
                     event.changes.forEach { it.consume() }
                     continue
@@ -174,8 +180,10 @@ fun Modifier.twoFingerContextMenu(
                     // All fingers lifted — fire if it was a clean 2-finger tap!
                     if (twoFingerActive && !aborted) {
                         val elapsed = System.currentTimeMillis() - twoFingerStartMs
-                        if (elapsed <= 420L) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                        if (elapsed <= curTapWindowMs) {
+                            if (curHapticEnabled) {
+                                haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            }
                             curTrigger(twoFingerMidpoint)
                         }
                     }
@@ -243,7 +251,8 @@ fun FileContextDropdownOverlay(
     onCopyNameOrPath: (MediaFileEntity, Boolean) -> Unit,
     onShareFile: (MediaFileEntity) -> Unit,
     onShowProperties: (MediaFileEntity) -> Unit,
-    onDeleteOrTrash: (List<MediaFileEntity>) -> Unit
+    onDeleteOrTrash: (List<MediaFileEntity>) -> Unit,
+    onConvertFiles: ((List<MediaFileEntity>) -> Unit)? = null
 ) {
     AnimatedVisibility(
         visible = request != null && request.files.isNotEmpty(),
@@ -583,6 +592,20 @@ fun FileContextDropdownOverlay(
                                 onClick = {
                                     onDismiss()
                                     onEditMetadataTags(files)
+                                }
+                            )
+                        }
+
+                        if (settings.ctxShowConvert && onConvertFiles != null) {
+                            ContextMenuRow(
+                                icon = Icons.Filled.SwapHoriz,
+                                label = if (isMulti) "Umwandeln (${files.size} Dateien)…" else "Umwandeln (Datei → Datei)…",
+                                subtitle = "WebP, PDF, GIF, Audio, SVG, STL/OBJ & Smart-Pipelines",
+                                tint = Color(0xFF38BDF8),
+                                tag = "ctx_action_convert",
+                                onClick = {
+                                    onDismiss()
+                                    onConvertFiles(files)
                                 }
                             )
                         }

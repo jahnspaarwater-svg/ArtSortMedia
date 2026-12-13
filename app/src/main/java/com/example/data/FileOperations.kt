@@ -92,6 +92,11 @@ object FileOperations {
                     "AUDIO" -> entry.mediaType == MediaType.AUDIO
                     "TEXT" -> entry.mediaType == MediaType.TEXT
                     "M3U" -> entry.file.extension.equals("m3u", true) || entry.file.extension.equals("m3u8", true)
+                    "3D" -> {
+                        val ln = entry.file.name.lowercase()
+                        ln.endsWith(".stl") || ln.endsWith(".obj") || ln.endsWith(".step") ||
+                            ln.endsWith(".stp") || ln.endsWith(".cad.json") || ln.endsWith("_preview.gif") || ln.endsWith(".gif")
+                    }
                     else -> true
                 }
             }
@@ -268,6 +273,11 @@ object FileOperations {
                     "AUDIO" -> entry.mediaType == MediaType.AUDIO
                     "TEXT" -> entry.mediaType == MediaType.TEXT
                     "M3U" -> ext == "m3u" || ext == "m3u8"
+                    "3D" -> {
+                        val ln = entry.file.name.lowercase()
+                        ln.endsWith(".stl") || ln.endsWith(".obj") || ln.endsWith(".step") ||
+                            ln.endsWith(".stp") || ln.endsWith(".cad.json") || ln.endsWith("_preview.gif") || ln.endsWith(".gif")
+                    }
                     "ARCHIVE" -> ext in setOf("zip", "rar", "7z", "tar", "gz")
                     "RECENT" -> (now - entry.lastModified) <= sevenDaysMs
                     "LARGE" -> entry.sizeBytes >= largeThreshold
@@ -577,8 +587,77 @@ object FileOperations {
                     "Kopie in „${playlist.name}“ gespeichert"
                 }
 
+                AssignmentAction.MOVE -> {
+                    val moveRes = executeMoveToPlaylistFolder(context, media, playlist, duplicatePolicy)
+                    moveRes.getOrThrow().message
+                }
+
                 else -> "Verknüpft"
             }
+        }
+    }
+
+    data class MoveToPlaylistResult(
+        val message: String,
+        val newUriString: String?,
+        val newFolderPath: String?,
+        val newName: String?
+    )
+
+    suspend fun executeMoveToPlaylistFolder(
+        context: Context,
+        media: MediaFileEntity,
+        playlist: MediaCollectionEntity,
+        duplicatePolicy: DuplicatePolicy
+    ): Result<MoveToPlaylistResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val destDir = playlistFolderFor(context, playlist.name, playlist.folderPath)
+            val uri = Uri.parse(media.uriString)
+            val srcFile = if (uri.scheme == "file" && uri.path != null) File(uri.path!!) else null
+
+            // Already inside target folder?
+            if (srcFile != null && srcFile.parentFile?.canonicalPath == destDir.canonicalPath) {
+                return@runCatching MoveToPlaylistResult(
+                    message = "Bereits in „${playlist.name}“",
+                    newUriString = null,
+                    newFolderPath = null,
+                    newName = null
+                )
+            }
+
+            val rawTarget = File(destDir, safeFileName(media.name))
+            val target = when {
+                !rawTarget.exists() -> rawTarget
+                duplicatePolicy == DuplicatePolicy.SKIP -> return@runCatching MoveToPlaylistResult(
+                    message = "Bereits in „${playlist.name}“ vorhanden",
+                    newUriString = null,
+                    newFolderPath = null,
+                    newName = null
+                )
+                duplicatePolicy == DuplicatePolicy.OVERWRITE -> rawTarget
+                else -> uniqueTarget(destDir, safeFileName(media.name))
+            }
+
+            if (srcFile != null && srcFile.exists()) {
+                val renamed = srcFile.renameTo(target)
+                if (!renamed) {
+                    srcFile.copyTo(target, overwrite = true)
+                    runCatching { srcFile.delete() }
+                }
+            } else {
+                context.contentResolver.openInputStream(uri)?.use { input ->
+                    target.outputStream().use { output -> input.copyTo(output) }
+                } ?: error("Quelldatei nicht lesbar")
+                // Best-effort cleanup of original content URI if owned/writable
+                runCatching { context.contentResolver.delete(uri, null, null) }
+            }
+
+            MoveToPlaylistResult(
+                message = "In „${playlist.name}“ verschoben",
+                newUriString = Uri.fromFile(target).toString(),
+                newFolderPath = destDir.absolutePath,
+                newName = target.name
+            )
         }
     }
 

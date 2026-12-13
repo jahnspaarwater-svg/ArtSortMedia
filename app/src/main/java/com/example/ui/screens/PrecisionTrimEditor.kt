@@ -14,6 +14,8 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -46,6 +48,7 @@ import androidx.compose.material.icons.filled.ContentCut
 import androidx.compose.material.icons.filled.FirstPage
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.LastPage
+import androidx.compose.material.icons.filled.Lightbulb
 import androidx.compose.material.icons.filled.Loop
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
@@ -87,9 +90,11 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -437,7 +442,7 @@ fun PrecisionTrimEditorPanel(
                 ) {
                     Icon(Icons.Filled.ContentCut, null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(5.dp))
-                    Text(if (isSaving) "…" else "Kopie", style = MaterialTheme.typography.labelLarge)
+                    Text(if (isSaving) "…" else "Speichern", style = MaterialTheme.typography.labelLarge)
                 }
             }
 
@@ -586,7 +591,7 @@ fun PrecisionTrimEditorPanel(
                 ) {
                     Icon(Icons.Filled.FirstPage, null, modifier = Modifier.size(15.dp))
                     Spacer(Modifier.width(2.dp))
-                    Text("In", style = MaterialTheme.typography.labelMedium)
+                    Text("Start", style = MaterialTheme.typography.labelMedium)
                 }
 
                 // Loop toggle
@@ -650,7 +655,7 @@ fun PrecisionTrimEditorPanel(
                     contentPadding = PaddingValues(horizontal = 9.dp, vertical = 6.dp),
                     modifier = Modifier.testTag("trim_set_out_here")
                 ) {
-                    Text("Out", style = MaterialTheme.typography.labelMedium)
+                    Text("Ende", style = MaterialTheme.typography.labelMedium)
                     Spacer(Modifier.width(2.dp))
                     Icon(Icons.Filled.LastPage, null, modifier = Modifier.size(15.dp))
                 }
@@ -750,7 +755,44 @@ fun PrecisionTrimEditorPanel(
                         }
                     }
 
-                    // Interactive Timeline with Markers
+                    // Guided Tip + 1-Tap Quick-Trim Presets
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Icon(Icons.Filled.Lightbulb, null, tint = Color(0xFFFBBF24), modifier = Modifier.size(13.dp))
+                        Text(
+                            text = "Griffe = Kürzen · 2 Finger = Zoom · Lang = Marker",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF94A3B8)
+                        )
+                        Spacer(Modifier.width(4.dp))
+                        listOf(
+                            "Alles" to { inMs = 0L; outMs = totalMs; seekPreviewTo(0L) },
+                            "10s" to { val s = playheadMs.coerceIn(0L, (totalMs - 1000L).coerceAtLeast(0L)); inMs = s; outMs = (s + 10_000L).coerceAtMost(totalMs); seekPreviewTo(s) },
+                            "30s" to { val s = playheadMs.coerceIn(0L, (totalMs - 1000L).coerceAtLeast(0L)); inMs = s; outMs = (s + 30_000L).coerceAtMost(totalMs); seekPreviewTo(s) },
+                            "Mitte" to { val mid = totalMs / 2L; val half = minOf(5_000L, totalMs / 4L); inMs = (mid - half).coerceAtLeast(0L); outMs = (mid + half).coerceAtMost(totalMs); seekPreviewTo(inMs) }
+                        ).forEach { (presetLabel, applyPreset) ->
+                            Surface(
+                                onClick = applyPreset,
+                                shape = RoundedCornerShape(7.dp),
+                                color = Color(0xFF19243A),
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.28f))
+                            ) {
+                                Text(
+                                    text = presetLabel,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color(0xFFE2E8F0),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Interactive Timeline with Markers, 2-Finger Pinch-Zoom, Double-Tap Zoom & Long-Press Marker
                     PrecisionTrimTimeline(
                         totalMs = totalMs,
                         inMs = inMs,
@@ -771,7 +813,15 @@ fun PrecisionTrimEditorPanel(
                             activeMarker = 1
                             seekPreviewTo(next)
                         },
-                        onPlayheadChanged = { next -> seekPreviewTo(next) }
+                        onPlayheadChanged = { next -> seekPreviewTo(next) },
+                        onZoomChanged = { nextZoom -> zoomLevel = nextZoom.coerceIn(1f, 8f) },
+                        onLongPressMarker = { markerMs ->
+                            if (markersMs.none { abs(it - markerMs) < 250L }) {
+                                markersMs.add(markerMs)
+                                markersMs.sort()
+                            }
+                            seekPreviewTo(markerMs)
+                        }
                     )
 
                     // Quick Jump Marker Chips (when markers exist)
@@ -1199,15 +1249,21 @@ private fun PrecisionTrimTimeline(
     markersMs: List<Long>,
     onInChanged: (Long) -> Unit,
     onOutChanged: (Long) -> Unit,
-    onPlayheadChanged: (Long) -> Unit
+    onPlayheadChanged: (Long) -> Unit,
+    onZoomChanged: (Float) -> Unit = {},
+    onLongPressMarker: (Long) -> Unit = {}
 ) {
+    val haptic = LocalHapticFeedback.current
     val curTotal by rememberUpdatedState(totalMs.coerceAtLeast(1000L))
     val curIn by rememberUpdatedState(inMs)
     val curOut by rememberUpdatedState(outMs)
     val curPlayhead by rememberUpdatedState(playheadMs)
+    val curZoom by rememberUpdatedState(zoomLevel)
     val curOnIn by rememberUpdatedState(onInChanged)
     val curOnOut by rememberUpdatedState(onOutChanged)
     val curOnPlayhead by rememberUpdatedState(onPlayheadChanged)
+    val curOnZoom by rememberUpdatedState(onZoomChanged)
+    val curOnLongPressMarker by rememberUpdatedState(onLongPressMarker)
 
     // Compute visible window [windowStartMs .. windowEndMs] centered around active playhead when zoomed
     val windowDurationMs = (curTotal / zoomLevel.coerceAtLeast(1f)).toLong().coerceAtLeast(1000L)
@@ -1227,16 +1283,22 @@ private fun PrecisionTrimTimeline(
             .background(Color(0xFF080C15))
             .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(14.dp))
             .pointerInput(Unit) {
+                var lastTapTime = 0L
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val downTime = System.currentTimeMillis()
+                    val slop = viewConfiguration.touchSlop
+                    val longPressMs = 400L
+
                     val w = size.width.toFloat().coerceAtLeast(1f)
                     val span = (curWinEnd - curWinStart).coerceAtLeast(1L).toFloat()
                     val inX = ((curIn - curWinStart) / span) * w
                     val outX = ((curOut - curWinStart) / span) * w
 
                     val hitTol = 44.dp.toPx()
-                    val distIn = abs(down.position.x - inX)
-                    val distOut = abs(down.position.x - outX)
+                    val distIn = abs(downPos.x - inX)
+                    val distOut = abs(downPos.x - outX)
                     // 0 = drag In handle, 1 = drag Out handle, 2 = scrub Playhead
                     val target = when {
                         distIn <= hitTol && distIn <= distOut -> 0
@@ -1245,24 +1307,76 @@ private fun PrecisionTrimTimeline(
                     }
 
                     fun posToMs(px: Float): Long {
+                        val curSpan = (curWinEnd - curWinStart).coerceAtLeast(1L).toFloat()
                         val frac = (px / w).coerceIn(0f, 1f)
-                        return (curWinStart + (frac * span).toLong()).coerceIn(0L, curTotal)
+                        return (curWinStart + (frac * curSpan).toLong()).coerceIn(0L, curTotal)
                     }
 
-                    if (target == 2) {
-                        curOnPlayhead(posToMs(down.position.x))
-                    }
+                    // 0 = pending, 1 = 1-finger drag/trim, 2 = 2-finger pinch/scroll, 3 = long-pressed
+                    var mode = 0
 
                     while (true) {
-                        val ev = awaitPointerEvent()
-                        if (ev.changes.none { it.pressed }) break
-                        val ch = ev.changes.firstOrNull() ?: continue
-                        ch.consume()
-                        val ms = posToMs(ch.position.x)
-                        when (target) {
-                            0 -> curOnIn(ms.coerceIn(0L, (curOut - 300L).coerceAtLeast(0L)))
-                            1 -> curOnOut(ms.coerceIn((curIn + 300L).coerceAtMost(curTotal), curTotal))
-                            else -> curOnPlayhead(ms)
+                        val elapsed = System.currentTimeMillis() - downTime
+                        val ev = if (mode == 0 && target == 2 && elapsed < longPressMs) {
+                            withTimeoutOrNull(longPressMs - elapsed) { awaitPointerEvent() }
+                        } else {
+                            awaitPointerEvent()
+                        }
+
+                        if (ev == null) {
+                            // Long press on timeline -> drop a chapter marker with haptic feedback!
+                            mode = 3
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            curOnLongPressMarker(posToMs(downPos.x))
+                            continue
+                        }
+
+                        val pressed = ev.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) break
+
+                        if (pressed.size >= 2) {
+                            mode = 2
+                            val z = ev.calculateZoom()
+                            val p = ev.calculatePan()
+                            if (abs(z - 1f) > 0.008f) {
+                                curOnZoom((curZoom * z).coerceIn(1f, 8f))
+                            }
+                            if (abs(p.x) > 1f && curZoom > 1.05f) {
+                                val curSpan = (curWinEnd - curWinStart).coerceAtLeast(1L).toFloat()
+                                val deltaMs = (-p.x / w * curSpan).toLong()
+                                curOnPlayhead((curPlayhead + deltaMs).coerceIn(0L, curTotal))
+                            }
+                            ev.changes.forEach { it.consume() }
+                        } else {
+                            val ch = pressed.first()
+                            if (mode == 2 || mode == 3) {
+                                ch.consume()
+                            } else {
+                                if (mode == 0 && (target != 2 || abs(ch.position.x - downPos.x) > slop)) {
+                                    mode = 1
+                                }
+                                if (mode == 1) {
+                                    ch.consume()
+                                    val ms = posToMs(ch.position.x)
+                                    when (target) {
+                                        0 -> curOnIn(ms.coerceIn(0L, (curOut - 300L).coerceAtLeast(0L)))
+                                        1 -> curOnOut(ms.coerceIn((curIn + 300L).coerceAtMost(curTotal), curTotal))
+                                        else -> curOnPlayhead(ms)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (mode == 0 && target == 2) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapTime <= 280L) {
+                            lastTapTime = 0L
+                            curOnPlayhead(posToMs(downPos.x))
+                            curOnZoom(if (curZoom > 1.5f) 1f else 4f)
+                        } else {
+                            lastTapTime = now
+                            curOnPlayhead(posToMs(downPos.x))
                         }
                     }
                 }

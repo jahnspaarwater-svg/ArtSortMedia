@@ -22,12 +22,14 @@ enum class CollectionKind(val label: String) {
  * Per-playlist assignment mode (Z1 / Decision #9):
  * - UNSET: prompts user on first assignment ("Welche Ablage-Art für diese Playlist?")
  * - COPY: copies real file into the playlist's folder on disk
+ * - MOVE: moves real file into the playlist's folder on disk and updates its URI/folderPath
  * - M3U: writes entry into <Playlistname>.m3u inside the playlist's folder
  * - REFERENCE: app-internal Room DB reference only (zero extra storage)
  */
 enum class AssignmentAction(val label: String, val shortLabel: String) {
     UNSET("Beim 1. Mal fragen", "Fragen"),
     COPY("Kopie in Ordner", "Kopie"),
+    MOVE("In Ordner verschieben", "Verschieben"),
     M3U("Merkliste (.m3u)", ".m3u"),
     REFERENCE("Nur Verknüpfung", "Link")
 }

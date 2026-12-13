@@ -72,21 +72,47 @@ class MediaRepository(
                     addedAt = now
                 )
             )
-            val diskRes = FileOperations.executeAssignToDisk(
-                context = context,
-                media = current,
-                playlist = collection,
-                duplicatePolicy = duplicatePolicy,
-                m3uRelative = m3uRelative
-            )
-            diskRes.onSuccess { msg ->
-                lastMsg = msg
-                okCount++
-            }.onFailure { err ->
-                lastMsg = err.message ?: "Fehler beim Schreiben"
+            if (collection.assignmentAction == AssignmentAction.MOVE) {
+                val moveRes = FileOperations.executeMoveToPlaylistFolder(
+                    context = context,
+                    media = current,
+                    playlist = collection,
+                    duplicatePolicy = duplicatePolicy
+                )
+                moveRes.onSuccess { res ->
+                    lastMsg = res.message
+                    okCount++
+                    if (res.newUriString != null && res.newFolderPath != null) {
+                        dao.updateFile(
+                            current.copy(
+                                uriString = res.newUriString,
+                                folderPath = res.newFolderPath,
+                                name = res.newName ?: current.name,
+                                isSorted = true,
+                                lastModified = now
+                            )
+                        )
+                    }
+                }.onFailure { err ->
+                    lastMsg = err.message ?: "Fehler beim Verschieben"
+                }
+            } else {
+                val diskRes = FileOperations.executeAssignToDisk(
+                    context = context,
+                    media = current,
+                    playlist = collection,
+                    duplicatePolicy = duplicatePolicy,
+                    m3uRelative = m3uRelative
+                )
+                diskRes.onSuccess { msg ->
+                    lastMsg = msg
+                    okCount++
+                }.onFailure { err ->
+                    lastMsg = err.message ?: "Fehler beim Schreiben"
+                }
             }
 
-            if (markAsSorted) {
+            if (markAsSorted && collection.assignmentAction != AssignmentAction.MOVE) {
                 dao.updateFileSortStatus(fileId = fileId, sorted = true, archived = false)
             }
             dao.insertHistory(
@@ -604,62 +630,38 @@ class MediaRepository(
     }
 
     /**
-     * Non-destructive Image Editor Pro export: applies rotation, horizontal/vertical flip,
-     * aspect-ratio crop, 9 studio filters + brightness/contrast/saturation/warmth, radial vignette,
-     * watermark/caption text, and JPG/PNG compression without touching the original.
+     * Non-destructive Image Editor Pro export: applies EXIF orientation, coarse ±90° rotation,
+     * horizontal/vertical flip, fine straightening rotation with auto-fit scaling, 9 studio filters
+     * + brightness/contrast/saturation/warmth, multi-brush paint strokes with layer eraser,
+     * exact interactive normalized crop, radial vignette, watermark/caption text, and JPG/PNG export
+     * without touching the original.
      */
     suspend fun saveEditedImageCopy(
         source: MediaFileEntity,
         options: ImageEditOptions
     ): Result<MediaFileEntity> = withContext(Dispatchers.IO) {
         runCatching {
-            val uri = Uri.parse(source.uriString)
-            val originalBitmap = if (uri.scheme == "file" && uri.path != null) {
-                BitmapFactory.decodeFile(uri.path)
-            } else {
-                context.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
-            } ?: error("Bild konnte nicht dekodiert werden")
+            val originalBitmap = com.example.ui.components.decodeOrientedBitmap(
+                context = context,
+                uriString = source.uriString,
+                maxEdgePx = 0
+            ) ?: error("Bild konnte nicht dekodiert werden")
 
-            // 1. Rotate & Flip H/V
-            val transformed = if (options.rotation % 360f != 0f || options.flipH || options.flipV) {
-                val matrix = Matrix().apply {
-                    if (options.flipH || options.flipV) {
-                        postScale(
-                            if (options.flipH) -1f else 1f,
-                            if (options.flipV) -1f else 1f
-                        )
-                    }
-                    if (options.rotation % 360f != 0f) {
-                        postRotate(options.rotation)
-                    }
-                }
-                Bitmap.createBitmap(originalBitmap, 0, 0, originalBitmap.width, originalBitmap.height, matrix, true)
-            } else {
-                originalBitmap
-            }
+            // 1. Coarse 90° Rotation & Flip H/V
+            val coarse = com.example.ui.components.applyCoarseTransformBitmap(
+                source = originalBitmap,
+                rotationDeg = options.rotation,
+                flipH = options.flipH,
+                flipV = options.flipV
+            )
 
-            // 2. Center Aspect Crop if selected
-            val cropped = if (options.cropAspect.ratio != null) {
-                val targetRatio = options.cropAspect.ratio
-                val curW = transformed.width
-                val curH = transformed.height
-                val curRatio = curW.toFloat() / curH.toFloat().coerceAtLeast(1f)
-                val (cropW, cropH) = if (curRatio > targetRatio) {
-                    (curH * targetRatio).toInt().coerceIn(1, curW) to curH
-                } else {
-                    curW to (curW / targetRatio).toInt().coerceIn(1, curH)
-                }
-                val x0 = ((curW - cropW) / 2).coerceAtLeast(0)
-                val y0 = ((curH - cropH) / 2).coerceAtLeast(0)
-                Bitmap.createBitmap(transformed, x0, y0, cropW, cropH)
-            } else {
-                transformed
-            }
+            val fullW = coarse.width.coerceAtLeast(1)
+            val fullH = coarse.height.coerceAtLeast(1)
 
-            // 3. Apply ColorMatrix (9 filters + brightness/contrast/saturation/warmth)
-            val output = Bitmap.createBitmap(cropped.width, cropped.height, Bitmap.Config.ARGB_8888)
-            val canvas = Canvas(output)
-            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            // 2. Render fine rotation (auto-fit scaled) + ColorMatrix + Paint Strokes onto full transformed frame
+            val fullRendered = Bitmap.createBitmap(fullW, fullH, Bitmap.Config.ARGB_8888)
+            val fullCanvas = Canvas(fullRendered)
+            val imgPaint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
             val cm = ColorMatrix(
                 ImageColorMath.buildColorMatrixArray(
                     filter = options.filter,
@@ -669,10 +671,57 @@ class MediaRepository(
                     warmth = options.warmth
                 )
             )
-            paint.colorFilter = ColorMatrixColorFilter(cm)
-            canvas.drawBitmap(cropped, 0f, 0f, paint)
+            imgPaint.colorFilter = ColorMatrixColorFilter(cm)
 
-            // 4. Radial Vignette
+            fullCanvas.save()
+            if (kotlin.math.abs(options.fineRotation) > 0.01f) {
+                val cx = fullW / 2f
+                val cy = fullH / 2f
+                val autoFit = ImageColorMath.computeAutoFitScale(
+                    width = fullW.toFloat(),
+                    height = fullH.toFloat(),
+                    fineRotationDeg = options.fineRotation
+                )
+                fullCanvas.translate(cx, cy)
+                fullCanvas.rotate(options.fineRotation)
+                fullCanvas.scale(autoFit, autoFit)
+                fullCanvas.translate(-cx, -cy)
+            }
+            fullCanvas.drawBitmap(coarse, 0f, 0f, imgPaint)
+            fullCanvas.restore()
+
+            // Paint strokes layer (Pen, Marker, Neon, Arrow, Rect, Circle, real layer Eraser)
+            if (options.strokes.isNotEmpty()) {
+                com.example.ui.components.drawImageStrokesOnAndroidCanvas(
+                    canvas = fullCanvas,
+                    strokes = options.strokes,
+                    canvasWidth = fullW.toFloat(),
+                    canvasHeight = fullH.toFloat()
+                )
+            }
+
+            // 3. Exact Normalized Crop (matching live interactive crop handles)
+            val effectiveCrop = when {
+                !options.cropRect.isFull -> options.cropRect.clamped(0.05f)
+                options.cropAspect.ratio != null -> NormalizedCropRect.centeredForAspect(
+                    imageAspect = fullW.toFloat() / fullH.toFloat(),
+                    targetAspect = options.cropAspect.ratio
+                )
+                else -> NormalizedCropRect.FULL
+            }
+            val cropX = (effectiveCrop.left * fullW).toInt().coerceIn(0, fullW - 1)
+            val cropY = (effectiveCrop.top * fullH).toInt().coerceIn(0, fullH - 1)
+            val cropW = ((effectiveCrop.right - effectiveCrop.left) * fullW).toInt().coerceIn(1, fullW - cropX)
+            val cropH = ((effectiveCrop.bottom - effectiveCrop.top) * fullH).toInt().coerceIn(1, fullH - cropY)
+
+            val output = if (cropX == 0 && cropY == 0 && cropW == fullW && cropH == fullH) {
+                fullRendered
+            } else {
+                Bitmap.createBitmap(fullRendered, cropX, cropY, cropW, cropH)
+            }
+            val outCanvas = Canvas(output)
+
+            // 4. Radial Vignette applied to cropped output frame
             if (options.vignette > 0.01f) {
                 val cx = output.width / 2f
                 val cy = output.height / 2f
@@ -692,7 +741,7 @@ class MediaRepository(
                         android.graphics.Shader.TileMode.CLAMP
                     )
                 }
-                canvas.drawRect(0f, 0f, output.width.toFloat(), output.height.toFloat(), vigPaint)
+                outCanvas.drawRect(0f, 0f, output.width.toFloat(), output.height.toFloat(), vigPaint)
             }
 
             // 5. Optional Watermark / Caption Overlay
@@ -719,9 +768,9 @@ class MediaRepository(
                 val bgPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                     color = android.graphics.Color.argb(150, 0, 0, 0)
                 }
-                canvas.drawRoundRect(bgRect, 18f, 18f, bgPaint)
+                outCanvas.drawRoundRect(bgRect, 18f, 18f, bgPaint)
                 val baseline = bgRect.centerY() - (txtPaint.descent() + txtPaint.ascent()) / 2f
-                canvas.drawText(caption, output.width / 2f, baseline, txtPaint)
+                outCanvas.drawText(caption, output.width / 2f, baseline, txtPaint)
             }
 
             // 6. Export in chosen format (JPG or PNG)
@@ -732,19 +781,28 @@ class MediaRepository(
             FileOutputStream(targetFile).use { out ->
                 output.compress(
                     if (isPng) Bitmap.CompressFormat.PNG else Bitmap.CompressFormat.JPEG,
-                    if (isPng) 100 else 93,
+                    if (isPng) 100 else options.exportQuality.coerceIn(20, 100),
                     out
                 )
             }
-            if (cropped !== transformed) cropped.recycle()
-            if (transformed !== originalBitmap) transformed.recycle()
+            if (output !== fullRendered) fullRendered.recycle()
+            if (coarse !== originalBitmap) coarse.recycle()
             originalBitmap.recycle()
             output.recycle()
 
             val summaryParts = buildList {
-                if (options.filter != EditFilter.NONE) add(options.filter.label)
                 if (options.cropAspect != CropAspect.FREE) add(options.cropAspect.label)
-                if (options.rotation.toInt() != 0) add("${options.rotation.toInt()}°")
+                else if (!options.cropRect.isFull) add("Zuschnitt")
+                val totalDeg = options.rotation + options.fineRotation
+                if (kotlin.math.abs(totalDeg) > 0.05f) {
+                    add(
+                        if (kotlin.math.abs(options.fineRotation) > 0.05f)
+                            String.format(java.util.Locale.US, "%.1f°", totalDeg)
+                        else "${options.rotation.toInt()}°"
+                    )
+                }
+                if (options.strokes.isNotEmpty()) add("Bemalt")
+                if (options.filter != EditFilter.NONE) add(options.filter.label)
                 if (options.vignette > 0.05f) add("Vignette")
                 if (caption.isNotEmpty()) add("Text")
                 add(options.exportFormat.label)
@@ -1431,15 +1489,52 @@ class MediaRepository(
         runCatching {
             resolver.takePersistableUriPermission(
                 treeUri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
+                Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
             )
+        }.onFailure {
+            runCatching {
+                resolver.takePersistableUriPermission(treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
         }
-        val treeDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+        val rootDocId = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
             ?: return@withContext 0
-        val folderName = treeDocId.substringAfterLast(':').substringAfterLast('/').ifBlank { "Ordner" }
-        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeDocId)
+        val rootFolderName = rootDocId.substringAfterLast(':').trim('/').ifBlank { "Gerätespeicher" }
+        scanSafTreeRecursive(
+            resolver = resolver,
+            treeUri = treeUri,
+            parentDocId = rootDocId,
+            folderLabel = "Gerät/$rootFolderName",
+            depth = 0,
+            maxDepth = 4,
+            maxFiles = 600
+        )
+    }
 
-        var imported = 0
+    /**
+     * Automatically re-scans all previously linked SAF device folders (DCIM, Pictures, Downloads, Music…)
+     * on app launch or manual refresh so new device files appear automatically in the Library GridView.
+     */
+    suspend fun resyncPersistedDeviceTrees(): Int = withContext(Dispatchers.IO) {
+        val linked = DeviceLibraryEngine.getPersistedDeviceFolders(context)
+        var totalAdded = 0
+        for (folder in linked) {
+            totalAdded += runCatching { importDocumentTree(folder.treeUri) }.getOrDefault(0)
+        }
+        totalAdded
+    }
+
+    private suspend fun scanSafTreeRecursive(
+        resolver: ContentResolver,
+        treeUri: Uri,
+        parentDocId: String,
+        folderLabel: String,
+        depth: Int,
+        maxDepth: Int,
+        maxFiles: Int,
+        counter: IntArray = intArrayOf(0)
+    ): Int {
+        if (depth > maxDepth || counter[0] >= maxFiles) return 0
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
             DocumentsContract.Document.COLUMN_DOCUMENT_ID,
             DocumentsContract.Document.COLUMN_DISPLAY_NAME,
@@ -1447,46 +1542,74 @@ class MediaRepository(
             DocumentsContract.Document.COLUMN_SIZE,
             DocumentsContract.Document.COLUMN_LAST_MODIFIED
         )
+        var imported = 0
+        val subDirs = mutableListOf<Pair<String, String>>()
 
-        resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
-            val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
-            val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
-            val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
-            val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
-            val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
+        runCatching {
+            resolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+                val idCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val nameCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                val mimeCol = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                val modCol = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_LAST_MODIFIED)
 
-            while (cursor.moveToNext()) {
-                val docId = cursor.getString(idCol) ?: continue
-                val mime = cursor.getString(mimeCol) ?: ""
-                if (mime == DocumentsContract.Document.MIME_TYPE_DIR) continue
-                val name = cursor.getString(nameCol) ?: "Unbenannt"
-                val mediaType = classifyMediaType(mime, name) ?: continue
-                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-                val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
-                val modified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else System.currentTimeMillis()
-                val duration = if (mediaType == MediaType.AUDIO || mediaType == MediaType.VIDEO) {
-                    extractDurationMs(docUri)
-                } else 0L
-                val textBody = if (mediaType == MediaType.TEXT) readTextPreview(resolver, docUri) else ""
+                while (cursor.moveToNext() && counter[0] < maxFiles) {
+                    val docId = cursor.getString(idCol) ?: continue
+                    val mime = cursor.getString(mimeCol) ?: ""
+                    val name = cursor.getString(nameCol) ?: "Unbenannt"
+                    if (name.startsWith(".")) continue
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        if (depth < maxDepth) {
+                            subDirs += docId to "$folderLabel/$name"
+                        }
+                        continue
+                    }
+                    val mediaType = classifyMediaType(mime, name) ?: continue
+                    counter[0]++
+                    val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                    val uriStr = docUri.toString()
+                    if (dao.getFileByUri(uriStr) != null) continue
 
-                val insertedId = dao.insertFile(
-                    MediaFileEntity(
-                        uriString = docUri.toString(),
-                        name = name,
-                        mediaType = mediaType,
-                        mimeType = mime.ifBlank { defaultMimeFor(mediaType) },
-                        sizeBytes = size,
-                        durationMs = duration,
-                        folderPath = "Gerät/$folderName",
-                        textPreview = textBody,
-                        lastModified = modified,
-                        addedAt = System.currentTimeMillis()
+                    val size = if (sizeCol >= 0 && !cursor.isNull(sizeCol)) cursor.getLong(sizeCol) else 0L
+                    val modified = if (modCol >= 0 && !cursor.isNull(modCol)) cursor.getLong(modCol) else System.currentTimeMillis()
+                    val duration = if (mediaType == MediaType.AUDIO || mediaType == MediaType.VIDEO) {
+                        extractDurationMs(docUri)
+                    } else 0L
+                    val textBody = if (mediaType == MediaType.TEXT) readTextPreview(resolver, docUri) else ""
+
+                    val insertedId = dao.insertFile(
+                        MediaFileEntity(
+                            uriString = uriStr,
+                            name = name,
+                            mediaType = mediaType,
+                            mimeType = mime.ifBlank { defaultMimeFor(mediaType) },
+                            sizeBytes = size,
+                            durationMs = duration,
+                            folderPath = folderLabel,
+                            textPreview = textBody,
+                            lastModified = modified,
+                            addedAt = System.currentTimeMillis()
+                        )
                     )
-                )
-                if (insertedId > 0L) imported++
+                    if (insertedId > 0L) imported++
+                }
             }
         }
-        imported
+
+        for ((subDocId, subLabel) in subDirs) {
+            if (counter[0] >= maxFiles) break
+            imported += scanSafTreeRecursive(
+                resolver = resolver,
+                treeUri = treeUri,
+                parentDocId = subDocId,
+                folderLabel = subLabel,
+                depth = depth + 1,
+                maxDepth = maxDepth,
+                maxFiles = maxFiles,
+                counter = counter
+            )
+        }
+        return imported
     }
 
     private fun buildEntityFromUri(
@@ -1589,5 +1712,60 @@ class MediaRepository(
         } catch (_: Exception) {
             "Textvorschau nicht verfügbar"
         }
+    }
+
+    /**
+     * Immediately registers a newly captured camera photo/video or recorded voice memo
+     * into Room so it shows up instantly in the Gallery Library, Player, and Swipe Deck.
+     */
+    suspend fun registerCapturedMediaFile(file: File): MediaFileEntity? = withContext(Dispatchers.IO) {
+        if (!file.exists() || file.length() <= 0L) return@withContext null
+        val uri = Uri.fromFile(file)
+        val existing = dao.getFileByUri(uri.toString())
+        if (existing != null) return@withContext existing
+        val mime = guessMimeFromName(file.name)
+        val mediaType = classifyMediaType(mime, file.name) ?: return@withContext null
+        val duration = if (mediaType == MediaType.AUDIO || mediaType == MediaType.VIDEO) {
+            extractDurationMs(uri)
+        } else 0L
+        val entity = MediaFileEntity(
+            uriString = uri.toString(),
+            name = file.name,
+            mediaType = mediaType,
+            mimeType = mime,
+            sizeBytes = file.length(),
+            durationMs = duration,
+            folderPath = file.parentFile?.absolutePath ?: FileOperations.workspaceRoot(context).absolutePath,
+            textPreview = "${mediaType.label} · Direkt aufgenommen",
+            lastModified = file.lastModified(),
+            addedAt = System.currentTimeMillis()
+        )
+        val id = dao.insertFile(entity)
+        entity.copy(id = id)
+    }
+
+    /**
+     * Saves text or links shared from other apps (WhatsApp, Browser, etc.) as a local Markdown note.
+     */
+    suspend fun importSharedTextNote(sharedText: String, sharedSubject: String? = null): MediaFileEntity? = withContext(Dispatchers.IO) {
+        val cleanText = sharedText.trim()
+        if (cleanText.isEmpty()) return@withContext null
+        val baseTitle = sharedSubject?.trim()?.takeIf { it.isNotBlank() }
+            ?: cleanText.lineSequence().firstOrNull()?.take(32)?.trim()
+            ?: "Geteilte_Notiz"
+        val safeTitle = baseTitle
+            .replace(Regex("[^a-zA-Z0-9äöüÄÖÜß _-]"), "")
+            .trim()
+            .replace(" ", "_")
+            .ifBlank { "Geteilte_Notiz" }
+        val stamp = java.text.SimpleDateFormat("HHmmss", java.util.Locale.getDefault()).format(java.util.Date())
+        val fileName = "${safeTitle}_$stamp.md"
+        val content = buildString {
+            appendLine("# ${sharedSubject?.takeIf { it.isNotBlank() } ?: "Geteilter Inhalt"}")
+            appendLine()
+            appendLine(cleanText)
+        }
+        val id = createLocalTextFile(fileName, content)
+        dao.getFileById(id)
     }
 }

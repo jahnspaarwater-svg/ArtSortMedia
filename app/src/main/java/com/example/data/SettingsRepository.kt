@@ -21,11 +21,101 @@ enum class SettingsAnchor {
     APPEARANCE,
     PLAYER_BARS,
     PLAYLISTS,
+    CAPTURE_HUB,
     GESTURES,
     CONTEXT_MENU,
     VIEWERS,
     TEXT_OVERLAY,
-    FILE_MANAGER
+    FILE_MANAGER,
+    CONVERTER_CAD,
+    PERFORMANCE,
+    PERMISSIONS
+}
+
+/**
+ * 1-Tap Workspace Profiles that configure UI density, Auto-Hide, Pie Menu, Floating Buttons,
+ * Explorer layout, and Rendering performance together.
+ */
+enum class WorkspaceSettingsPreset(
+    val id: String,
+    val label: String,
+    val subtitle: String,
+    val accentHex: Long
+) {
+    MINIMALIST(
+        id = "MINIMALIST",
+        label = "Minimalist",
+        subtitle = "Keine Pi-Pille, schnelles Auto-Hide, reine Gesten",
+        accentHex = 0xFF38BDF8L
+    ),
+    PHOTO_VIDEO(
+        id = "PHOTO_VIDEO",
+        label = "Foto & Video",
+        subtitle = "EXIF-Schutz an, WebP 85%, Original-Galerie 3 Spalten",
+        accentHex = 0xFFEC4899L
+    ),
+    CAD_3D(
+        id = "CAD_3D",
+        label = "3D & CAD",
+        subtitle = "0,01 mm Präzision, 22,5° Snap, 3D-LOD & Groß-Pi-Menü",
+        accentHex = 0xFF2DD4BFL
+    ),
+    ECO_BATTERY(
+        id = "ECO_BATTERY",
+        label = "Akku & Eco",
+        subtitle = "OLED-Schwarz, Eco-Render, LOD-Optimierung, 64 MB Cache",
+        accentHex = 0xFF34D399L
+    );
+
+    fun applyTo(cur: AppSettings): AppSettings = when (this) {
+        MINIMALIST -> cur.copy(
+            pieMenuEnabled = true,
+            pieMenuShowTriggerPill = false,
+            pieMenuSizeMode = 0,
+            autoHideEnabled = true,
+            autoHideSeconds = 3,
+            autoHideFloatingButtons = true,
+            autoHideModeSwitcher = true,
+            showMediaSwitcherBar = true,
+            explorerAutoFloatingPresets = false,
+            fmGridColumns = 3
+        )
+        PHOTO_VIDEO -> cur.copy(
+            pieMenuEnabled = true,
+            pieMenuShowTriggerPill = true,
+            pieMenuSizeMode = 1,
+            converterImageQuality = 85,
+            converterMaxEdgePx = 2048,
+            converterAutoStripExif = true,
+            converterGifFrames = 20,
+            fmGridView = true,
+            fmGridColumns = 3,
+            fmGridAspectMode = 3,
+            perfEcoRenderMode = false,
+            perfLodDuringDrag = true
+        )
+        CAD_3D -> cur.copy(
+            pieMenuEnabled = true,
+            pieMenuShowTriggerPill = true,
+            pieMenuSizeMode = 2,
+            cadDefaultGridStepMm = 0.01f,
+            cadAngleSnapDeg = 22.5f,
+            cadAutoGroundOnImport = true,
+            perfLodDuringDrag = true,
+            perfEcoRenderMode = false,
+            keepScreenOn = true
+        )
+        ECO_BATTERY -> cur.copy(
+            themeOledBlack = true,
+            auraEnabled = false,
+            perfEcoRenderMode = true,
+            perfLodDuringDrag = true,
+            perfSmartImageCacheMb = 64,
+            converterGifFrames = 12,
+            converterGifSizePx = 320,
+            keepScreenOn = false
+        )
+    }
 }
 
 enum class DuplicatePolicy(val label: String) {
@@ -50,6 +140,8 @@ enum class CropAspect(val label: String, val ratio: Float?) {
     FREE("Frei", null),
     SQUARE_1_1("1:1", 1f),
     CLASSIC_4_3("4:3", 4f / 3f),
+    PORTRAIT_3_4("3:4", 3f / 4f),
+    PHOTO_3_2("3:2", 3f / 2f),
     WIDE_16_9("16:9", 16f / 9f),
     PORTRAIT_9_16("9:16", 9f / 16f)
 }
@@ -59,11 +151,78 @@ enum class ImageExportFormat(val label: String, val ext: String, val mime: Strin
     PNG("PNG", ".png", "image/png")
 }
 
+/**
+ * Normalized crop rectangle in 0f..1f coordinates of the transformed (rotated/flipped) image.
+ */
+data class NormalizedCropRect(
+    val left: Float = 0f,
+    val top: Float = 0f,
+    val right: Float = 1f,
+    val bottom: Float = 1f
+) {
+    val width: Float get() = (right - left).coerceAtLeast(0.05f)
+    val height: Float get() = (bottom - top).coerceAtLeast(0.05f)
+    val isFull: Boolean
+        get() = left <= 0.002f && top <= 0.002f && right >= 0.998f && bottom >= 0.998f
+
+    fun clamped(minSpan: Float = 0.12f): NormalizedCropRect {
+        val l = left.coerceIn(0f, 1f - minSpan)
+        val t = top.coerceIn(0f, 1f - minSpan)
+        val r = right.coerceIn(l + minSpan, 1f)
+        val b = bottom.coerceIn(t + minSpan, 1f)
+        return NormalizedCropRect(l, t, r, b)
+    }
+
+    companion object {
+        val FULL = NormalizedCropRect(0f, 0f, 1f, 1f)
+
+        /**
+         * Fits the largest centered crop rectangle matching [targetAspect] inside an image of [imageAspect].
+         */
+        fun centeredForAspect(imageAspect: Float, targetAspect: Float): NormalizedCropRect {
+            val safeImg = imageAspect.coerceAtLeast(0.05f)
+            val safeTarget = targetAspect.coerceAtLeast(0.05f)
+            return if (safeImg > safeTarget) {
+                val normW = (safeTarget / safeImg).coerceIn(0.12f, 1f)
+                val padX = (1f - normW) / 2f
+                NormalizedCropRect(padX, 0f, 1f - padX, 1f)
+            } else {
+                val normH = (safeImg / safeTarget).coerceIn(0.12f, 1f)
+                val padY = (1f - normH) / 2f
+                NormalizedCropRect(0f, padY, 1f, 1f - padY)
+            }
+        }
+    }
+}
+
+enum class ImageBrushType(val label: String) {
+    PEN("Stift"),
+    MARKER("Marker"),
+    NEON("Neon"),
+    ARROW("Pfeil"),
+    RECT("Rahmen"),
+    CIRCLE("Kreis"),
+    ERASER("Radierer")
+}
+
+data class NormalizedPoint(val x: Float, val y: Float)
+
+data class ImageDrawStroke(
+    val points: List<NormalizedPoint>,
+    val colorHex: Long,
+    val strokeWidthNorm: Float,
+    val brushType: ImageBrushType = ImageBrushType.PEN,
+    val alpha: Float = 1.0f
+)
+
 data class ImageEditOptions(
     val rotation: Float = 0f,
+    val fineRotation: Float = 0f,
     val flipH: Boolean = false,
     val flipV: Boolean = false,
     val cropAspect: CropAspect = CropAspect.FREE,
+    val cropRect: NormalizedCropRect = NormalizedCropRect.FULL,
+    val strokes: List<ImageDrawStroke> = emptyList(),
     val filter: EditFilter = EditFilter.NONE,
     val brightness: Float = 1.0f,
     val contrast: Float = 1.0f,
@@ -72,13 +231,160 @@ data class ImageEditOptions(
     val vignette: Float = 0.0f,
     val overlayText: String = "",
     val overlayTextColorHex: Long = 0xFFFFFFFFL,
-    val exportFormat: ImageExportFormat = ImageExportFormat.JPG
+    val exportFormat: ImageExportFormat = ImageExportFormat.JPG,
+    val exportQuality: Int = 92
 )
 
+enum class CapturePresetAction(
+    val label: String,
+    val shortLabel: String,
+    val defaultFolder: String,
+    val defaultPrefix: String,
+    val defaultColorHex: Long
+) {
+    SCREEN_VIDEO("Bildschirm-Video", "Screen", "Videos", "Bildschirm", 0xFFF43F5EL),
+    SCREENSHOT("Screenshot", "Shot", "Bilder", "Screenshot", 0xFF38BDF8L),
+    INTERNAL_AUDIO("Internes Audio", "Int. Audio", "Audio", "Intern_Audio", 0xFFA855F7L),
+    EXTERNAL_MIC("Externes Mikrofon", "Mikrofon", "Audio", "Sprachmemo", 0xFF10B981L),
+    CAMERA_PHOTO("Kamera-Foto", "Foto", "Bilder", "Foto", 0xFFF59E0BL),
+    CAMERA_VIDEO("Kamera-Video", "Kamera", "Videos", "KameraVideo", 0xFFEC4899L)
+}
+
+data class CaptureButtonPreset(
+    val id: String,
+    val name: String,
+    val action: CapturePresetAction,
+    val colorHex: Long = action.defaultColorHex,
+    val enabledAsFloatingButton: Boolean = false,
+    val withMicAudio: Boolean = true,
+    val highQuality: Boolean = true,
+    val folderName: String = action.defaultFolder,
+    val filePrefix: String = action.defaultPrefix,
+    val offsetX: Float = 0f,
+    val offsetY: Float = 0f
+)
+
+object CapturePresetCodec {
+    fun defaultPresets(): List<CaptureButtonPreset> = listOf(
+        CaptureButtonPreset(
+            id = "preset_screen_video",
+            name = "Bildschirm HD",
+            action = CapturePresetAction.SCREEN_VIDEO,
+            colorHex = CapturePresetAction.SCREEN_VIDEO.defaultColorHex,
+            enabledAsFloatingButton = false,
+            withMicAudio = true,
+            highQuality = true
+        ),
+        CaptureButtonPreset(
+            id = "preset_screenshot",
+            name = "Screenshot",
+            action = CapturePresetAction.SCREENSHOT,
+            colorHex = CapturePresetAction.SCREENSHOT.defaultColorHex,
+            enabledAsFloatingButton = false
+        ),
+        CaptureButtonPreset(
+            id = "preset_internal_audio",
+            name = "Internes Audio",
+            action = CapturePresetAction.INTERNAL_AUDIO,
+            colorHex = CapturePresetAction.INTERNAL_AUDIO.defaultColorHex,
+            enabledAsFloatingButton = false
+        ),
+        CaptureButtonPreset(
+            id = "preset_external_mic",
+            name = "Mikrofon",
+            action = CapturePresetAction.EXTERNAL_MIC,
+            colorHex = CapturePresetAction.EXTERNAL_MIC.defaultColorHex,
+            enabledAsFloatingButton = false
+        ),
+        CaptureButtonPreset(
+            id = "preset_camera_photo",
+            name = "Kamera-Foto",
+            action = CapturePresetAction.CAMERA_PHOTO,
+            colorHex = CapturePresetAction.CAMERA_PHOTO.defaultColorHex,
+            enabledAsFloatingButton = false
+        ),
+        CaptureButtonPreset(
+            id = "preset_camera_video",
+            name = "Kamera-Video",
+            action = CapturePresetAction.CAMERA_VIDEO,
+            colorHex = CapturePresetAction.CAMERA_VIDEO.defaultColorHex,
+            enabledAsFloatingButton = false
+        )
+    )
+
+    fun encode(presets: List<CaptureButtonPreset>): String {
+        val arr = org.json.JSONArray()
+        presets.forEach { p ->
+            arr.put(
+                JSONObject().apply {
+                    put("id", p.id)
+                    put("name", p.name)
+                    put("action", p.action.name)
+                    put("colorHex", p.colorHex)
+                    put("enabled", p.enabledAsFloatingButton)
+                    put("withMic", p.withMicAudio)
+                    put("hq", p.highQuality)
+                    put("folder", p.folderName)
+                    put("prefix", p.filePrefix)
+                    put("x", p.offsetX.toDouble())
+                    put("y", p.offsetY.toDouble())
+                }
+            )
+        }
+        return arr.toString()
+    }
+
+    fun decode(json: String): List<CaptureButtonPreset> {
+        if (json.isBlank()) return defaultPresets()
+        return runCatching {
+            val arr = org.json.JSONArray(json)
+            if (arr.length() == 0) return defaultPresets()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val actionName = o.optString("action", CapturePresetAction.SCREEN_VIDEO.name)
+                    val action = CapturePresetAction.entries.firstOrNull { it.name == actionName }
+                        ?: CapturePresetAction.SCREEN_VIDEO
+                    add(
+                        CaptureButtonPreset(
+                            id = o.optString("id", "preset_$i").ifBlank { "preset_$i" },
+                            name = o.optString("name", action.label).ifBlank { action.label },
+                            action = action,
+                            colorHex = o.optLong("colorHex", action.defaultColorHex),
+                            enabledAsFloatingButton = o.optBoolean("enabled", false),
+                            withMicAudio = o.optBoolean("withMic", true),
+                            highQuality = o.optBoolean("hq", true),
+                            folderName = o.optString("folder", action.defaultFolder).ifBlank { action.defaultFolder },
+                            filePrefix = o.optString("prefix", action.defaultPrefix).ifBlank { action.defaultPrefix },
+                            offsetX = o.optDouble("x", 0.0).toFloat(),
+                            offsetY = o.optDouble("y", 0.0).toFloat()
+                        )
+                    )
+                }
+            }.ifEmpty { defaultPresets() }
+        }.getOrElse { defaultPresets() }
+    }
+}
+
 /**
- * Shared 4x5 Android/Compose ColorMatrix builder so live preview and exported Bitmap match cleanly.
+ * Shared 4x5 Android/Compose ColorMatrix & geometry math so live preview and exported Bitmap match cleanly.
  */
 object ImageColorMath {
+    /**
+     * Exact minimal scale factor so an image of [width] x [height] rotated by [fineRotationDeg]
+     * still completely covers its original frame without black corner triangles.
+     */
+    fun computeAutoFitScale(width: Float, height: Float, fineRotationDeg: Float): Float {
+        if (kotlin.math.abs(fineRotationDeg) < 0.01f) return 1f
+        val safeW = width.coerceAtLeast(1f)
+        val safeH = height.coerceAtLeast(1f)
+        val rad = Math.toRadians(kotlin.math.abs(fineRotationDeg).toDouble())
+        val cosA = kotlin.math.cos(rad).toFloat()
+        val sinA = kotlin.math.sin(rad).toFloat()
+        val aspectMax = maxOf(safeW / safeH, safeH / safeW)
+        return (cosA + aspectMax * sinA).coerceIn(1f, 3.5f)
+    }
+
     fun buildColorMatrixArray(
         filter: EditFilter,
         brightness: Float = 1.0f,
@@ -256,6 +562,12 @@ data class AppSettings(
     val showDragNameBadge: Boolean = true,
     val floatingButtonsLocked: Boolean = false,
     val floatingSnapToGrid: Boolean = false,
+    val showCaptureFloatingButton: Boolean = true,
+    val mainCaptureButtonAction: CapturePresetAction = CapturePresetAction.SCREEN_VIDEO,
+    val captureButtonAlpha: Float = 0.85f,
+    val hideCaptureButtonInRecording: Boolean = true,
+    val showSystemWideCaptureBar: Boolean = false,
+    val capturePresetsJson: String = "",
     val auraEnabled: Boolean = true,
     val auraIntensity: Float = 0.55f,
     val duplicatePolicy: DuplicatePolicy = DuplicatePolicy.SKIP,
@@ -279,6 +591,12 @@ data class AppSettings(
     val ctxShowShare: Boolean = false,
     val ctxShowProperties: Boolean = false,
     val ctxShowDelete: Boolean = false,
+    val ctxShowConvert: Boolean = true,
+    // Unified Radial Pie Menu & Multi-Touch Sensitivity
+    val pieMenuEnabled: Boolean = true,
+    val pieMenuShowTriggerPill: Boolean = true,
+    val pieMenuSizeMode: Int = 1, // 0=Kompakt, 1=Standard, 2=Groß
+    val twoFingerTapWindowMs: Int = 420, // 260..650 ms
     val blockSystemBackEdge: Boolean = false,
     val hapticFeedbackEnabled: Boolean = true,
     val confirmBeforeExit: Boolean = false,
@@ -300,8 +618,13 @@ data class AppSettings(
     val fmSortMode: Int = 0, // 0=Name, 1=Datum, 2=Größe, 3=Typ
     val fmSortDescending: Boolean = false,
     val fmShowHidden: Boolean = false,
-    val fmGridView: Boolean = false,
-    val fmGridColumns: Int = 3, // 2, 3, or 4
+    val fmGridView: Boolean = true,
+    val fmGridColumns: Int = 3, // 1..6 (1=Hero Groß, 2=Große Galerie, 3=Standard, 4..6=Kompakt/Übersicht)
+    val fmGridAspectMode: Int = 3, // 0=1:1 Quadrat, 1=4:5 Hochformat, 2=16:9 Breit, 3=Original-Profil (Hochkant/Quer)
+    val explorerAutoFloatingPresets: Boolean = true,
+    val explorerFloatingPresetsCsv: String = "ASPECT_PROFILE,VIEW_MODE,SELECT_ALL,NEW_FOLDER,WEB_CANVAS,STORAGE_TOOLS",
+    val explorerFloatingOffsetX: Float = 0f,
+    val explorerFloatingOffsetY: Float = 0f,
     val fmFoldersFirst: Boolean = true,
     val fmShowFileSize: Boolean = true,
     val fmShowFileDate: Boolean = false,
@@ -315,8 +638,67 @@ data class AppSettings(
     // Persisted paths & switcher offset
     val lastFolderPath: String = "",
     val switcherOffsetX: Float = 0f,
-    val switcherOffsetY: Float = 0f
+    val switcherOffsetY: Float = 0f,
+    val captureHubOffsetX: Float = 0f,
+    val captureHubOffsetY: Float = 0f,
+    val pinnedDashboardRoutesCsv: String = "FILES,CAD,INFINITY_CANVAS,AUDIO_TOOLBOX,QR_COLOR",
+    val universalFloatingButtonsJson: String = "[]",
+    val floatingRadialGroupEnabled: Boolean = true,
+    // Universal Converter & Export Smart-Defaults
+    val converterImageQuality: Int = 85, // 60..100
+    val converterMaxEdgePx: Int = 2048, // 0=Original, 1280, 1920, 2048, 3840
+    val converterAutoStripExif: Boolean = true,
+    val converterGifFrames: Int = 18, // 12, 18, 24, 32
+    val converterGifSizePx: Int = 420, // 320, 420, 560
+    val converterUseExportsSubfolder: Boolean = false,
+    // CAD & 3D Precision Defaults (Angle Snap: 45° / 22.5° / 0.5°)
+    val cadDefaultGridStepMm: Float = 0.01f, // 0.01, 0.1, 0.5, 1.0
+    val cadAngleSnapDeg: Float = 22.5f, // 45.0, 22.5, 0.5
+    val cadAutoGroundOnImport: Boolean = true,
+    val cadDefaultMaterial: String = "PLA", // PLA, PETG, ABS, RESIN
+    // Rendering & Efficiency Engine
+    val perfEcoRenderMode: Boolean = false,
+    val perfLodDuringDrag: Boolean = true,
+    val perfSmartImageCacheMb: Int = 96,
+    // Smart Automation, Custom Pie Macros & Global Command Palette
+    val explorerFolderRulesJson: String = "",
+    val pieMenuCustomMacrosCsv: String = "CMD_PALETTE,ECO_TOGGLE,CONVERTER",
+    val threeFingerCommandPaletteEnabled: Boolean = true,
+    val perfShowHud: Boolean = false,
+    val customPipelinesJson: String = "",
+    val imageLookPresetsJson: String = ""
 )
+
+/**
+ * Preconfigured Floating Button Presets automatically activated when the user opens the File Explorer.
+ */
+enum class ExplorerFloatingPreset(
+    val key: String,
+    val label: String,
+    val shortLabel: String,
+    val colorHex: Long
+) {
+    ASPECT_PROFILE("ASPECT_PROFILE", "Original-Profil (Hochkant/Quer)", "Profil", 0xFF38BDF8L),
+    VIEW_MODE("VIEW_MODE", "Raster / Liste umschalten", "Raster", 0xFFA855F7L),
+    SELECT_ALL("SELECT_ALL", "Alle markieren / Auswahl", "Alle", 0xFFF59E0BL),
+    NEW_FOLDER("NEW_FOLDER", "Neuer Ordner", "+Ordner", 0xFF10B981L),
+    WEB_CANVAS("WEB_CANVAS", "Ordner als Web-Canvas", "Canvas", 0xFF06B6D4L),
+    STORAGE_TOOLS("STORAGE_TOOLS", "Speicher & Duplikate", "Analyse", 0xFFF97316L),
+    QUICK_IMPORT("QUICK_IMPORT", "Fotos & Videos importieren", "Import", 0xFFEC4899L),
+    SPLIT_SCREEN("SPLIT_SCREEN", "Split-Screen (2 Ordner)", "Split", 0xFF6366F1L);
+
+    companion object {
+        fun parseCsv(csv: String): List<ExplorerFloatingPreset> {
+            val keys = csv.split(',').map { it.trim() }.filter { it.isNotEmpty() }
+            if (keys.isEmpty()) return listOf(ASPECT_PROFILE, VIEW_MODE, SELECT_ALL, NEW_FOLDER, WEB_CANVAS, STORAGE_TOOLS)
+            val parsed = keys.mapNotNull { k -> entries.firstOrNull { it.key == k } }.distinct()
+            return parsed.ifEmpty { listOf(ASPECT_PROFILE, VIEW_MODE, SELECT_ALL, NEW_FOLDER, WEB_CANVAS) }
+        }
+
+        fun toCsv(presets: List<ExplorerFloatingPreset>): String =
+            presets.distinct().joinToString(",") { it.key }
+    }
+}
 
 class SettingsRepository(private val context: Context) {
 
@@ -389,6 +771,11 @@ class SettingsRepository(private val context: Context) {
         val FM_SHOW_HIDDEN = booleanPreferencesKey("fm_show_hidden")
         val FM_GRID_VIEW = booleanPreferencesKey("fm_grid_view")
         val FM_GRID_COLS = intPreferencesKey("fm_grid_columns")
+        val FM_GRID_ASPECT = intPreferencesKey("fm_grid_aspect_mode")
+        val EXPLORER_AUTO_FLOATING = booleanPreferencesKey("explorer_auto_floating_presets")
+        val EXPLORER_FLOATING_CSV = stringPreferencesKey("explorer_floating_presets_csv")
+        val EXPLORER_FLOATING_X = floatPreferencesKey("explorer_floating_offset_x")
+        val EXPLORER_FLOATING_Y = floatPreferencesKey("explorer_floating_offset_y")
         val FM_FOLDERS_FIRST = booleanPreferencesKey("fm_folders_first")
         val FM_SHOW_SIZE = booleanPreferencesKey("fm_show_file_size")
         val FM_SHOW_DATE = booleanPreferencesKey("fm_show_file_date")
@@ -402,6 +789,41 @@ class SettingsRepository(private val context: Context) {
         val LAST_FOLDER = stringPreferencesKey("last_folder_path")
         val SWITCHER_X = floatPreferencesKey("switcher_offset_x")
         val SWITCHER_Y = floatPreferencesKey("switcher_offset_y")
+        val CAPTURE_HUB_X = floatPreferencesKey("capture_hub_offset_x")
+        val CAPTURE_HUB_Y = floatPreferencesKey("capture_hub_offset_y")
+        val SHOW_CAPTURE_HUB = booleanPreferencesKey("show_capture_floating_btn")
+        val MAIN_CAPTURE_ACTION = stringPreferencesKey("main_capture_btn_action")
+        val CAPTURE_BTN_ALPHA = floatPreferencesKey("capture_floating_btn_alpha")
+        val HIDE_CAPTURE_IN_REC = booleanPreferencesKey("hide_capture_btn_in_rec")
+        val SHOW_SYSTEM_CAPTURE_BAR = booleanPreferencesKey("show_system_wide_capture_bar")
+        val CAPTURE_PRESETS_JSON = stringPreferencesKey("capture_button_presets_json")
+        val PINNED_DASHBOARD_ROUTES = stringPreferencesKey("pinned_dashboard_routes_csv")
+        val UNIVERSAL_FLOATING_JSON = stringPreferencesKey("universal_floating_buttons_json")
+        val FLOATING_RADIAL_GROUP = booleanPreferencesKey("floating_radial_group_enabled")
+        val CTX_SHOW_CONVERT = booleanPreferencesKey("ctx_show_convert")
+        val PIE_MENU_ENABLED = booleanPreferencesKey("pie_menu_enabled")
+        val PIE_SHOW_TRIGGER_PILL = booleanPreferencesKey("pie_show_trigger_pill")
+        val PIE_SIZE_MODE = intPreferencesKey("pie_size_mode")
+        val TWO_FINGER_WINDOW_MS = intPreferencesKey("two_finger_tap_window_ms")
+        val CONV_IMG_QUALITY = intPreferencesKey("converter_image_quality")
+        val CONV_MAX_EDGE = intPreferencesKey("converter_max_edge_px")
+        val CONV_AUTO_EXIF = booleanPreferencesKey("converter_auto_strip_exif")
+        val CONV_GIF_FRAMES = intPreferencesKey("converter_gif_frames")
+        val CONV_GIF_SIZE = intPreferencesKey("converter_gif_size_px")
+        val CONV_EXPORTS_SUBFOLDER = booleanPreferencesKey("converter_use_exports_subfolder")
+        val CAD_GRID_STEP_MM = floatPreferencesKey("cad_default_grid_step_mm")
+        val CAD_ANGLE_SNAP_DEG = floatPreferencesKey("cad_angle_snap_deg")
+        val CAD_AUTO_GROUND = booleanPreferencesKey("cad_auto_ground_on_import")
+        val CAD_DEFAULT_MATERIAL = stringPreferencesKey("cad_default_material")
+        val PERF_ECO_RENDER = booleanPreferencesKey("perf_eco_render_mode")
+        val PERF_LOD_DRAG = booleanPreferencesKey("perf_lod_during_drag")
+        val PERF_IMAGE_CACHE_MB = intPreferencesKey("perf_smart_image_cache_mb")
+        val EXPLORER_FOLDER_RULES_JSON = stringPreferencesKey("explorer_folder_rules_json")
+        val PIE_CUSTOM_MACROS_CSV = stringPreferencesKey("pie_custom_macros_csv")
+        val THREE_FINGER_CMD_PALETTE = booleanPreferencesKey("three_finger_cmd_palette_enabled")
+        val PERF_SHOW_HUD = booleanPreferencesKey("perf_show_hud")
+        val CUSTOM_PIPELINES_JSON = stringPreferencesKey("custom_pipelines_json")
+        val IMAGE_LOOK_PRESETS_JSON = stringPreferencesKey("image_look_presets_json")
     }
 
     val settingsFlow: Flow<AppSettings> = context.settingsDataStore.data.map { p ->
@@ -473,8 +895,13 @@ class SettingsRepository(private val context: Context) {
             fmSortMode = (p[K.FM_SORT_MODE] ?: 0).coerceIn(0, 3),
             fmSortDescending = p[K.FM_SORT_DESC] ?: false,
             fmShowHidden = p[K.FM_SHOW_HIDDEN] ?: false,
-            fmGridView = p[K.FM_GRID_VIEW] ?: false,
-            fmGridColumns = (p[K.FM_GRID_COLS] ?: 3).coerceIn(2, 4),
+            fmGridView = p[K.FM_GRID_VIEW] ?: true,
+            fmGridColumns = (p[K.FM_GRID_COLS] ?: 3).coerceIn(1, 6),
+            fmGridAspectMode = (p[K.FM_GRID_ASPECT] ?: 3).coerceIn(0, 3),
+            explorerAutoFloatingPresets = p[K.EXPLORER_AUTO_FLOATING] ?: true,
+            explorerFloatingPresetsCsv = p[K.EXPLORER_FLOATING_CSV] ?: "ASPECT_PROFILE,VIEW_MODE,SELECT_ALL,NEW_FOLDER,WEB_CANVAS,STORAGE_TOOLS",
+            explorerFloatingOffsetX = p[K.EXPLORER_FLOATING_X] ?: 0f,
+            explorerFloatingOffsetY = p[K.EXPLORER_FLOATING_Y] ?: 0f,
             fmFoldersFirst = p[K.FM_FOLDERS_FIRST] ?: true,
             fmShowFileSize = p[K.FM_SHOW_SIZE] ?: true,
             fmShowFileDate = p[K.FM_SHOW_DATE] ?: false,
@@ -487,7 +914,43 @@ class SettingsRepository(private val context: Context) {
             fmBookmarksCsv = p[K.FM_BOOKMARKS] ?: "",
             lastFolderPath = p[K.LAST_FOLDER] ?: "",
             switcherOffsetX = p[K.SWITCHER_X] ?: 0f,
-            switcherOffsetY = p[K.SWITCHER_Y] ?: 0f
+            switcherOffsetY = p[K.SWITCHER_Y] ?: 0f,
+            captureHubOffsetX = p[K.CAPTURE_HUB_X] ?: 0f,
+            captureHubOffsetY = p[K.CAPTURE_HUB_Y] ?: 0f,
+            showCaptureFloatingButton = p[K.SHOW_CAPTURE_HUB] ?: true,
+            mainCaptureButtonAction = CapturePresetAction.entries.firstOrNull { it.name == p[K.MAIN_CAPTURE_ACTION] }
+                ?: CapturePresetAction.SCREEN_VIDEO,
+            captureButtonAlpha = (p[K.CAPTURE_BTN_ALPHA] ?: 0.85f).coerceIn(0.15f, 1.0f),
+            hideCaptureButtonInRecording = p[K.HIDE_CAPTURE_IN_REC] ?: true,
+            showSystemWideCaptureBar = p[K.SHOW_SYSTEM_CAPTURE_BAR] ?: false,
+            capturePresetsJson = p[K.CAPTURE_PRESETS_JSON] ?: "",
+            pinnedDashboardRoutesCsv = p[K.PINNED_DASHBOARD_ROUTES] ?: "FILES,CAD,INFINITY_CANVAS,AUDIO_TOOLBOX,QR_COLOR",
+            universalFloatingButtonsJson = p[K.UNIVERSAL_FLOATING_JSON] ?: "[]",
+            floatingRadialGroupEnabled = p[K.FLOATING_RADIAL_GROUP] ?: true,
+            ctxShowConvert = p[K.CTX_SHOW_CONVERT] ?: true,
+            pieMenuEnabled = p[K.PIE_MENU_ENABLED] ?: true,
+            pieMenuShowTriggerPill = p[K.PIE_SHOW_TRIGGER_PILL] ?: true,
+            pieMenuSizeMode = (p[K.PIE_SIZE_MODE] ?: 1).coerceIn(0, 2),
+            twoFingerTapWindowMs = (p[K.TWO_FINGER_WINDOW_MS] ?: 420).coerceIn(260, 650),
+            converterImageQuality = (p[K.CONV_IMG_QUALITY] ?: 85).coerceIn(60, 100),
+            converterMaxEdgePx = p[K.CONV_MAX_EDGE] ?: 2048,
+            converterAutoStripExif = p[K.CONV_AUTO_EXIF] ?: true,
+            converterGifFrames = (p[K.CONV_GIF_FRAMES] ?: 18).coerceIn(8, 36),
+            converterGifSizePx = (p[K.CONV_GIF_SIZE] ?: 420).coerceIn(240, 640),
+            converterUseExportsSubfolder = p[K.CONV_EXPORTS_SUBFOLDER] ?: false,
+            cadDefaultGridStepMm = (p[K.CAD_GRID_STEP_MM] ?: 0.01f).coerceIn(0.01f, 5.0f),
+            cadAngleSnapDeg = (p[K.CAD_ANGLE_SNAP_DEG] ?: 22.5f).coerceIn(0.5f, 45.0f),
+            cadAutoGroundOnImport = p[K.CAD_AUTO_GROUND] ?: true,
+            cadDefaultMaterial = p[K.CAD_DEFAULT_MATERIAL] ?: "PLA",
+            perfEcoRenderMode = p[K.PERF_ECO_RENDER] ?: false,
+            perfLodDuringDrag = p[K.PERF_LOD_DRAG] ?: true,
+            perfSmartImageCacheMb = (p[K.PERF_IMAGE_CACHE_MB] ?: 96).coerceIn(32, 256),
+            explorerFolderRulesJson = p[K.EXPLORER_FOLDER_RULES_JSON] ?: "",
+            pieMenuCustomMacrosCsv = p[K.PIE_CUSTOM_MACROS_CSV] ?: "CMD_PALETTE,ECO_TOGGLE,CONVERTER",
+            threeFingerCommandPaletteEnabled = p[K.THREE_FINGER_CMD_PALETTE] ?: true,
+            perfShowHud = p[K.PERF_SHOW_HUD] ?: false,
+            customPipelinesJson = p[K.CUSTOM_PIPELINES_JSON] ?: "",
+            imageLookPresetsJson = p[K.IMAGE_LOOK_PRESETS_JSON] ?: ""
         )
     }
 
@@ -565,7 +1028,12 @@ class SettingsRepository(private val context: Context) {
             p[K.FM_SORT_DESC] = s.fmSortDescending
             p[K.FM_SHOW_HIDDEN] = s.fmShowHidden
             p[K.FM_GRID_VIEW] = s.fmGridView
-            p[K.FM_GRID_COLS] = s.fmGridColumns.coerceIn(2, 4)
+            p[K.FM_GRID_COLS] = s.fmGridColumns.coerceIn(1, 6)
+            p[K.FM_GRID_ASPECT] = s.fmGridAspectMode.coerceIn(0, 3)
+            p[K.EXPLORER_AUTO_FLOATING] = s.explorerAutoFloatingPresets
+            p[K.EXPLORER_FLOATING_CSV] = s.explorerFloatingPresetsCsv
+            p[K.EXPLORER_FLOATING_X] = s.explorerFloatingOffsetX
+            p[K.EXPLORER_FLOATING_Y] = s.explorerFloatingOffsetY
             p[K.FM_FOLDERS_FIRST] = s.fmFoldersFirst
             p[K.FM_SHOW_SIZE] = s.fmShowFileSize
             p[K.FM_SHOW_DATE] = s.fmShowFileDate
@@ -579,6 +1047,41 @@ class SettingsRepository(private val context: Context) {
             p[K.LAST_FOLDER] = s.lastFolderPath
             p[K.SWITCHER_X] = s.switcherOffsetX
             p[K.SWITCHER_Y] = s.switcherOffsetY
+            p[K.CAPTURE_HUB_X] = s.captureHubOffsetX
+            p[K.CAPTURE_HUB_Y] = s.captureHubOffsetY
+            p[K.SHOW_CAPTURE_HUB] = s.showCaptureFloatingButton
+            p[K.MAIN_CAPTURE_ACTION] = s.mainCaptureButtonAction.name
+            p[K.CAPTURE_BTN_ALPHA] = s.captureButtonAlpha.coerceIn(0.15f, 1.0f)
+            p[K.HIDE_CAPTURE_IN_REC] = s.hideCaptureButtonInRecording
+            p[K.SHOW_SYSTEM_CAPTURE_BAR] = s.showSystemWideCaptureBar
+            p[K.CAPTURE_PRESETS_JSON] = s.capturePresetsJson
+            p[K.PINNED_DASHBOARD_ROUTES] = s.pinnedDashboardRoutesCsv
+            p[K.UNIVERSAL_FLOATING_JSON] = s.universalFloatingButtonsJson
+            p[K.FLOATING_RADIAL_GROUP] = s.floatingRadialGroupEnabled
+            p[K.CTX_SHOW_CONVERT] = s.ctxShowConvert
+            p[K.PIE_MENU_ENABLED] = s.pieMenuEnabled
+            p[K.PIE_SHOW_TRIGGER_PILL] = s.pieMenuShowTriggerPill
+            p[K.PIE_SIZE_MODE] = s.pieMenuSizeMode.coerceIn(0, 2)
+            p[K.TWO_FINGER_WINDOW_MS] = s.twoFingerTapWindowMs.coerceIn(260, 650)
+            p[K.CONV_IMG_QUALITY] = s.converterImageQuality.coerceIn(60, 100)
+            p[K.CONV_MAX_EDGE] = s.converterMaxEdgePx
+            p[K.CONV_AUTO_EXIF] = s.converterAutoStripExif
+            p[K.CONV_GIF_FRAMES] = s.converterGifFrames.coerceIn(8, 36)
+            p[K.CONV_GIF_SIZE] = s.converterGifSizePx.coerceIn(240, 640)
+            p[K.CONV_EXPORTS_SUBFOLDER] = s.converterUseExportsSubfolder
+            p[K.CAD_GRID_STEP_MM] = s.cadDefaultGridStepMm.coerceIn(0.01f, 5.0f)
+            p[K.CAD_ANGLE_SNAP_DEG] = s.cadAngleSnapDeg.coerceIn(0.5f, 45.0f)
+            p[K.CAD_AUTO_GROUND] = s.cadAutoGroundOnImport
+            p[K.CAD_DEFAULT_MATERIAL] = s.cadDefaultMaterial
+            p[K.PERF_ECO_RENDER] = s.perfEcoRenderMode
+            p[K.PERF_LOD_DRAG] = s.perfLodDuringDrag
+            p[K.PERF_IMAGE_CACHE_MB] = s.perfSmartImageCacheMb.coerceIn(32, 256)
+            p[K.EXPLORER_FOLDER_RULES_JSON] = s.explorerFolderRulesJson
+            p[K.PIE_CUSTOM_MACROS_CSV] = s.pieMenuCustomMacrosCsv
+            p[K.THREE_FINGER_CMD_PALETTE] = s.threeFingerCommandPaletteEnabled
+            p[K.PERF_SHOW_HUD] = s.perfShowHud
+            p[K.CUSTOM_PIPELINES_JSON] = s.customPipelinesJson
+            p[K.IMAGE_LOOK_PRESETS_JSON] = s.imageLookPresetsJson
         }
     }
 
@@ -650,6 +1153,11 @@ class SettingsRepository(private val context: Context) {
             put("fmShowHidden", s.fmShowHidden)
             put("fmGridView", s.fmGridView)
             put("fmGridColumns", s.fmGridColumns)
+            put("fmGridAspectMode", s.fmGridAspectMode)
+            put("explorerAutoFloatingPresets", s.explorerAutoFloatingPresets)
+            put("explorerFloatingPresetsCsv", s.explorerFloatingPresetsCsv)
+            put("explorerFloatingOffsetX", s.explorerFloatingOffsetX.toDouble())
+            put("explorerFloatingOffsetY", s.explorerFloatingOffsetY.toDouble())
             put("fmFoldersFirst", s.fmFoldersFirst)
             put("fmShowFileSize", s.fmShowFileSize)
             put("fmShowFileDate", s.fmShowFileDate)
@@ -660,6 +1168,40 @@ class SettingsRepository(private val context: Context) {
             put("fmSplitScreen", s.fmSplitScreen)
             put("fmSplitVertical", s.fmSplitVertical)
             put("fmBookmarksCsv", s.fmBookmarksCsv)
+            put("showCaptureFloatingButton", s.showCaptureFloatingButton)
+            put("mainCaptureButtonAction", s.mainCaptureButtonAction.name)
+            put("captureButtonAlpha", s.captureButtonAlpha.toDouble())
+            put("hideCaptureButtonInRecording", s.hideCaptureButtonInRecording)
+            put("showSystemWideCaptureBar", s.showSystemWideCaptureBar)
+            put("capturePresetsJson", s.capturePresetsJson)
+            put("captureHubOffsetX", s.captureHubOffsetX.toDouble())
+            put("captureHubOffsetY", s.captureHubOffsetY.toDouble())
+            put("universalFloatingButtonsJson", s.universalFloatingButtonsJson)
+            put("floatingRadialGroupEnabled", s.floatingRadialGroupEnabled)
+            put("ctxShowConvert", s.ctxShowConvert)
+            put("pieMenuEnabled", s.pieMenuEnabled)
+            put("pieMenuShowTriggerPill", s.pieMenuShowTriggerPill)
+            put("pieMenuSizeMode", s.pieMenuSizeMode)
+            put("twoFingerTapWindowMs", s.twoFingerTapWindowMs)
+            put("converterImageQuality", s.converterImageQuality)
+            put("converterMaxEdgePx", s.converterMaxEdgePx)
+            put("converterAutoStripExif", s.converterAutoStripExif)
+            put("converterGifFrames", s.converterGifFrames)
+            put("converterGifSizePx", s.converterGifSizePx)
+            put("converterUseExportsSubfolder", s.converterUseExportsSubfolder)
+            put("cadDefaultGridStepMm", s.cadDefaultGridStepMm.toDouble())
+            put("cadAngleSnapDeg", s.cadAngleSnapDeg.toDouble())
+            put("cadAutoGroundOnImport", s.cadAutoGroundOnImport)
+            put("cadDefaultMaterial", s.cadDefaultMaterial)
+            put("perfEcoRenderMode", s.perfEcoRenderMode)
+            put("perfLodDuringDrag", s.perfLodDuringDrag)
+            put("perfSmartImageCacheMb", s.perfSmartImageCacheMb)
+            put("explorerFolderRulesJson", s.explorerFolderRulesJson)
+            put("pieMenuCustomMacrosCsv", s.pieMenuCustomMacrosCsv)
+            put("threeFingerCommandPaletteEnabled", s.threeFingerCommandPaletteEnabled)
+            put("perfShowHud", s.perfShowHud)
+            put("customPipelinesJson", s.customPipelinesJson)
+            put("imageLookPresetsJson", s.imageLookPresetsJson)
         }
         root.put("settings", settingsObj)
         val plArray = org.json.JSONArray()
@@ -749,7 +1291,12 @@ class SettingsRepository(private val context: Context) {
                 fmSortDescending = obj.optBoolean("fmSortDescending", current.fmSortDescending),
                 fmShowHidden = obj.optBoolean("fmShowHidden", current.fmShowHidden),
                 fmGridView = obj.optBoolean("fmGridView", current.fmGridView),
-                fmGridColumns = obj.optInt("fmGridColumns", current.fmGridColumns).coerceIn(2, 4),
+                fmGridColumns = obj.optInt("fmGridColumns", current.fmGridColumns).coerceIn(1, 6),
+                fmGridAspectMode = obj.optInt("fmGridAspectMode", current.fmGridAspectMode).coerceIn(0, 3),
+                explorerAutoFloatingPresets = obj.optBoolean("explorerAutoFloatingPresets", current.explorerAutoFloatingPresets),
+                explorerFloatingPresetsCsv = obj.optString("explorerFloatingPresetsCsv", current.explorerFloatingPresetsCsv),
+                explorerFloatingOffsetX = obj.optDouble("explorerFloatingOffsetX", current.explorerFloatingOffsetX.toDouble()).toFloat(),
+                explorerFloatingOffsetY = obj.optDouble("explorerFloatingOffsetY", current.explorerFloatingOffsetY.toDouble()).toFloat(),
                 fmFoldersFirst = obj.optBoolean("fmFoldersFirst", current.fmFoldersFirst),
                 fmShowFileSize = obj.optBoolean("fmShowFileSize", current.fmShowFileSize),
                 fmShowFileDate = obj.optBoolean("fmShowFileDate", current.fmShowFileDate),
@@ -759,7 +1306,43 @@ class SettingsRepository(private val context: Context) {
                 fmAutoRepairSources = obj.optBoolean("fmAutoRepairSources", current.fmAutoRepairSources),
                 fmSplitScreen = obj.optBoolean("fmSplitScreen", current.fmSplitScreen),
                 fmSplitVertical = obj.optBoolean("fmSplitVertical", current.fmSplitVertical),
-                fmBookmarksCsv = obj.optString("fmBookmarksCsv", current.fmBookmarksCsv)
+                fmBookmarksCsv = obj.optString("fmBookmarksCsv", current.fmBookmarksCsv),
+                showCaptureFloatingButton = obj.optBoolean("showCaptureFloatingButton", current.showCaptureFloatingButton),
+                mainCaptureButtonAction = CapturePresetAction.entries.firstOrNull {
+                    it.name == obj.optString("mainCaptureButtonAction", current.mainCaptureButtonAction.name)
+                } ?: current.mainCaptureButtonAction,
+                captureButtonAlpha = obj.optDouble("captureButtonAlpha", current.captureButtonAlpha.toDouble()).toFloat().coerceIn(0.15f, 1.0f),
+                hideCaptureButtonInRecording = obj.optBoolean("hideCaptureButtonInRecording", current.hideCaptureButtonInRecording),
+                showSystemWideCaptureBar = obj.optBoolean("showSystemWideCaptureBar", current.showSystemWideCaptureBar),
+                capturePresetsJson = obj.optString("capturePresetsJson", current.capturePresetsJson),
+                captureHubOffsetX = obj.optDouble("captureHubOffsetX", current.captureHubOffsetX.toDouble()).toFloat(),
+                captureHubOffsetY = obj.optDouble("captureHubOffsetY", current.captureHubOffsetY.toDouble()).toFloat(),
+                universalFloatingButtonsJson = obj.optString("universalFloatingButtonsJson", current.universalFloatingButtonsJson),
+                floatingRadialGroupEnabled = obj.optBoolean("floatingRadialGroupEnabled", current.floatingRadialGroupEnabled),
+                ctxShowConvert = obj.optBoolean("ctxShowConvert", current.ctxShowConvert),
+                pieMenuEnabled = obj.optBoolean("pieMenuEnabled", current.pieMenuEnabled),
+                pieMenuShowTriggerPill = obj.optBoolean("pieMenuShowTriggerPill", current.pieMenuShowTriggerPill),
+                pieMenuSizeMode = obj.optInt("pieMenuSizeMode", current.pieMenuSizeMode).coerceIn(0, 2),
+                twoFingerTapWindowMs = obj.optInt("twoFingerTapWindowMs", current.twoFingerTapWindowMs).coerceIn(260, 650),
+                converterImageQuality = obj.optInt("converterImageQuality", current.converterImageQuality).coerceIn(60, 100),
+                converterMaxEdgePx = obj.optInt("converterMaxEdgePx", current.converterMaxEdgePx),
+                converterAutoStripExif = obj.optBoolean("converterAutoStripExif", current.converterAutoStripExif),
+                converterGifFrames = obj.optInt("converterGifFrames", current.converterGifFrames).coerceIn(8, 36),
+                converterGifSizePx = obj.optInt("converterGifSizePx", current.converterGifSizePx).coerceIn(240, 640),
+                converterUseExportsSubfolder = obj.optBoolean("converterUseExportsSubfolder", current.converterUseExportsSubfolder),
+                cadDefaultGridStepMm = obj.optDouble("cadDefaultGridStepMm", current.cadDefaultGridStepMm.toDouble()).toFloat().coerceIn(0.01f, 5.0f),
+                cadAngleSnapDeg = obj.optDouble("cadAngleSnapDeg", current.cadAngleSnapDeg.toDouble()).toFloat().coerceIn(0.5f, 45.0f),
+                cadAutoGroundOnImport = obj.optBoolean("cadAutoGroundOnImport", current.cadAutoGroundOnImport),
+                cadDefaultMaterial = obj.optString("cadDefaultMaterial", current.cadDefaultMaterial),
+                perfEcoRenderMode = obj.optBoolean("perfEcoRenderMode", current.perfEcoRenderMode),
+                perfLodDuringDrag = obj.optBoolean("perfLodDuringDrag", current.perfLodDuringDrag),
+                perfSmartImageCacheMb = obj.optInt("perfSmartImageCacheMb", current.perfSmartImageCacheMb).coerceIn(32, 256),
+                explorerFolderRulesJson = obj.optString("explorerFolderRulesJson", current.explorerFolderRulesJson),
+                pieMenuCustomMacrosCsv = obj.optString("pieMenuCustomMacrosCsv", current.pieMenuCustomMacrosCsv),
+                threeFingerCommandPaletteEnabled = obj.optBoolean("threeFingerCommandPaletteEnabled", current.threeFingerCommandPaletteEnabled),
+                perfShowHud = obj.optBoolean("perfShowHud", current.perfShowHud),
+                customPipelinesJson = obj.optString("customPipelinesJson", current.customPipelinesJson),
+                imageLookPresetsJson = obj.optString("imageLookPresetsJson", current.imageLookPresetsJson)
             )
             saveAll(updated)
             true

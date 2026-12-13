@@ -1,8 +1,15 @@
 package com.example.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -29,7 +36,9 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.FolderOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
@@ -39,6 +48,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Slideshow
+import androidx.compose.material.icons.filled.TouchApp
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,6 +59,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -57,19 +68,26 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.AppSettings
+import com.example.data.MediaCollectionEntity
+import com.example.data.MediaFileEntity
 import com.example.data.MediaType
 import com.example.media.AudioPlaybackState
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -163,6 +181,279 @@ fun HoldableIconButton(
 }
 
 /**
+ * Translucent Song-Info Border/Strip sitting directly above the MusicPlayerBar:
+ * - Invisible/minimal by default so the screen stays clean.
+ * - Touching directly above the player reveals the translucent song info strip (title, time, index)
+ *   WITHOUT revealing Floating Buttons.
+ * - Holding directly above the player for 0.5 seconds (500ms) arms & enters Drag-and-Drop mode
+ *   for the currently active song (`audioState.activeTrack`), sliding in Floating Buttons so the
+ *   user can copy or move the active song straight into any Floating Button / folder.
+ */
+@Composable
+fun AbovePlayerSongInfoStrip(
+    audioState: AudioPlaybackState,
+    settings: AppSettings,
+    visible: Boolean,
+    dragController: MediaDragToFloatingController?,
+    onRevealStrip: () -> Unit,
+    onDragDropAssign: (MediaFileEntity, MediaCollectionEntity, Boolean) -> Unit,
+    onDoubleTapOpenThumbnail: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val accent = MaterialTheme.colorScheme.primary
+
+    var stripCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+    var lastTapUpTimeMs by remember { mutableLongStateOf(0L) }
+    val curTrack by rememberUpdatedState(audioState.activeTrack)
+    val curDragController by rememberUpdatedState(dragController)
+    val curOnReveal by rememberUpdatedState(onRevealStrip)
+    val curOnDragDropAssign by rememberUpdatedState(onDragDropAssign)
+    val curOnDoubleTap by rememberUpdatedState(onDoubleTapOpenThumbnail)
+
+    val isArmedHere = dragController?.dragSourceIsPlayerStrip == true &&
+        dragController.phase == MediaDragPhase.ARMED
+    val isDraggingHere = dragController?.dragSourceIsPlayerStrip == true &&
+        (dragController.isDragInteractionVisible || dragController.phase == MediaDragPhase.COMMITTING_MOVE)
+    val isDirectMoveHidingStrip = isDraggingHere &&
+        dragController?.activeTransferMode == MediaDragTransferMode.MOVE_DIRECT
+
+    val showVisualStrip = (visible || isArmedHere || (isDraggingHere && !isDirectMoveHidingStrip)) &&
+        !isDirectMoveHidingStrip
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth(0.90f)
+            .height(48.dp)
+            .onGloballyPositioned { stripCoords = it }
+            .pointerInput(Unit) {
+                val magneticSlopPx = with(density) { 42.dp.toPx() }
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    // Touching directly above the player immediately reveals the translucent song-info strip
+                    curOnReveal()
+
+                    var lastPos = down.position
+                    var dx = 0f
+                    var dy = 0f
+                    var armed = false
+                    var dragging = false
+
+                    val armJob = scope.launch {
+                        delay(500L)
+                        val track = curTrack
+                        val ctrl = curDragController
+                        if (track != null && ctrl != null && hypot(dx, dy) <= 22f) {
+                            armed = true
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val rootPos = stripCoords?.localToRoot(lastPos) ?: lastPos
+                            val stripCenter = stripCoords?.let {
+                                it.localToRoot(Offset(it.size.width / 2f, it.size.height / 2f))
+                            } ?: rootPos
+                            ctrl.armDrag(
+                                medium = track,
+                                rootPos = rootPos,
+                                stageCenter = stripCenter,
+                                fromPlayerStrip = true
+                            )
+                        }
+                    }
+
+                    while (true) {
+                        val ev = awaitPointerEvent()
+                        if (ev.changes.none { it.pressed }) break
+                        val ch = ev.changes.firstOrNull() ?: continue
+                        val d = ch.position - ch.previousPosition
+                        dx += d.x
+                        dy += d.y
+                        lastPos = ch.position
+                        val dist = hypot(dx, dy)
+
+                        if (!armed && dist > 22f) {
+                            armJob.cancel()
+                        } else if (armed && !dragging && dist > 10f) {
+                            val track = curTrack
+                            val ctrl = curDragController
+                            if (track != null && ctrl != null) {
+                                dragging = true
+                                ch.consume()
+                                val rootPos = stripCoords?.localToRoot(ch.position) ?: ch.position
+                                val stripCenter = stripCoords?.let {
+                                    it.localToRoot(Offset(it.size.width / 2f, it.size.height / 2f))
+                                } ?: rootPos
+                                ctrl.beginDragging(
+                                    medium = track,
+                                    currentRootPos = rootPos,
+                                    stageCenter = stripCenter,
+                                    magneticSlopPx = magneticSlopPx,
+                                    fromPlayerStrip = true
+                                )
+                            }
+                        } else if (dragging) {
+                            ch.consume()
+                            val rootPos = stripCoords?.localToRoot(ch.position) ?: ch.position
+                            curDragController?.updateDrag(rootPos, magneticSlopPx)
+                        }
+                    }
+
+                    armJob.cancel()
+                    val finalDist = hypot(dx, dy)
+                    if (dragging) {
+                        lastTapUpTimeMs = 0L
+                        curDragController?.finishDrag(scope, curOnDragDropAssign)
+                    } else if (armed) {
+                        lastTapUpTimeMs = 0L
+                        curDragController?.cancelArmed()
+                    } else if (finalDist <= 22f) {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapUpTimeMs in 40L..340L) {
+                            lastTapUpTimeMs = 0L
+                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            curOnDoubleTap()
+                        } else {
+                            lastTapUpTimeMs = now
+                        }
+                    } else {
+                        lastTapUpTimeMs = 0L
+                    }
+                }
+            }
+            .testTag("above_player_song_info_strip"),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        // Subtle tactile cue when hidden so the user knows the translucent rim above the player is reachable
+        if (!showVisualStrip && !isDirectMoveHidingStrip && audioState.activeTrack != null) {
+            Box(
+                modifier = Modifier
+                    .padding(bottom = 4.dp)
+                    .width(34.dp)
+                    .height(2.5.dp)
+                    .clip(RoundedCornerShape(99.dp))
+                    .background(accent.copy(alpha = 0.24f))
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showVisualStrip,
+            enter = fadeIn(tween(150)) + slideInVertically(tween(160)) { it / 2 },
+            exit = fadeOut(tween(170)) + slideOutVertically(tween(170)) { it / 2 }
+        ) {
+            val track = audioState.activeTrack
+            val isMove = dragController?.activeTransferMode == MediaDragTransferMode.MOVE_DIRECT
+            val rimColor = when {
+                isArmedHere && isMove -> Color(0xFFF59E0B)
+                isArmedHere -> accent
+                else -> accent.copy(alpha = 0.42f)
+            }
+            val stripBgAlpha = when {
+                isArmedHere -> 0.74f
+                else -> settings.titleStripAlpha.coerceIn(0.32f, 0.62f)
+            }
+            val dur = audioState.durationMs.coerceAtLeast(0L)
+            val pos = audioState.positionMs.coerceIn(0L, dur.coerceAtLeast(1L))
+            val idxTxt = if (audioState.queueSize > 0 && audioState.currentIndex >= 0) {
+                "${audioState.currentIndex + 1}/${audioState.queueSize}"
+            } else null
+
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = Color(0xFF0A0F1D).copy(alpha = stripBgAlpha),
+                border = BorderStroke(if (isArmedHere) 1.5.dp else 1.dp, rimColor),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 2.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(rimColor.copy(alpha = 0.20f))
+                            .border(1.dp, rimColor.copy(alpha = 0.75f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = when {
+                                isArmedHere -> Icons.Filled.TouchApp
+                                audioState.isPlaying -> Icons.Filled.GraphicEq
+                                else -> Icons.Filled.MusicNote
+                            },
+                            contentDescription = "Aktueller Song",
+                            tint = if (isArmedHere) rimColor else accent,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(1.dp)
+                    ) {
+                        Text(
+                            text = track?.name?.substringBeforeLast('.') ?: "Kein Song aktiv",
+                            style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = Color.White,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        val metaLine = buildString {
+                            if (track != null) {
+                                append(formatDurationMs(pos))
+                                if (dur > 0L) {
+                                    append(" / ")
+                                    append(formatDurationMs(dur))
+                                }
+                                if (idxTxt != null) {
+                                    append(" · ")
+                                    append(idxTxt)
+                                }
+                            } else {
+                                append("Audio-Wiedergabe bereit")
+                            }
+                        }
+                        Text(
+                            text = metaLine,
+                            style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                            fontFamily = JetBrainsMonoFamily,
+                            color = Color.White.copy(alpha = 0.72f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+
+                    if (track != null) {
+                        Surface(
+                            shape = RoundedCornerShape(99.dp),
+                            color = rimColor.copy(alpha = if (isArmedHere) 0.28f else 0.14f),
+                            border = BorderStroke(0.8.dp, rimColor.copy(alpha = 0.55f))
+                        ) {
+                            Text(
+                                text = when {
+                                    isArmedHere -> "Ziehen →"
+                                    else -> "2× Cover · 0,5s"
+                                },
+                                style = MaterialTheme.typography.labelSmall.copy(fontSize = 10.sp),
+                                fontWeight = FontWeight.Bold,
+                                color = if (isArmedHere) Color.White else accent,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
  * Permanent Bottom Audio Bar ("MusicPlayerBar"):
  * - Stays reachable across Bild / Video / Text so background music never dies.
  * - Horizontal swipe ←/→ (or fast flick): Next / Previous track (with mediaLoop).
@@ -186,6 +477,8 @@ fun MusicPlayerBar(
     onHoldSettings: () -> Unit,
     onUserInteraction: () -> Unit,
     onOpenSettingsClick: (() -> Unit)? = null,
+    showEmbeddedTitleStrip: Boolean = false,
+    applyNavigationBarsPadding: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -206,7 +499,7 @@ fun MusicPlayerBar(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .navigationBarsPadding()
+            .then(if (applyNavigationBarsPadding) Modifier.navigationBarsPadding() else Modifier)
             .padding(horizontal = 10.dp, vertical = 6.dp)
             .pointerInput(Unit) {
                 awaitEachGesture {
@@ -219,7 +512,7 @@ fun MusicPlayerBar(
                     var moved = false
                     var holdFired = false
                     val job = scope.launch {
-                        delay(1800L)
+                        delay(2000L)
                         if (!moved) {
                             holdFired = true
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -297,8 +590,8 @@ fun MusicPlayerBar(
             }
         }
 
-        // Semi-transparent Title Strip above bar
-        if (settings.showTitleStrip) {
+        // Optional Embedded Title Strip above bar (replaced by on-demand AbovePlayerSongInfoStrip)
+        if (showEmbeddedTitleStrip && settings.showTitleStrip) {
             Surface(
                 shape = RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp),
                 color = Color(0xFF0C101B).copy(alpha = settings.titleStripAlpha),
@@ -336,14 +629,24 @@ fun MusicPlayerBar(
         // Main Bar Card
         Surface(
             shape = RoundedCornerShape(radius),
-            color = Color(0xFF111624).copy(alpha = settings.barAlpha),
+            color = Color(0xFF0E1424).copy(alpha = settings.barAlpha),
+            shadowElevation = 10.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(radius))
+                .border(1.dp, accent.copy(alpha = 0.34f), RoundedCornerShape(radius))
                 .testTag("music_player_bar")
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                modifier = Modifier
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                accent.copy(alpha = 0.08f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (settings.showDragHandle) {
@@ -536,6 +839,7 @@ fun MediaTopBar(
     onUserInteraction: () -> Unit,
     onTapTitleRename: (() -> Unit)? = null,
     onOpenContextMenu: (() -> Unit)? = null,
+    isListLevel: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val scope = rememberCoroutineScope()
@@ -566,7 +870,7 @@ fun MediaTopBar(
                     var moved = false
                     var holdFired = false
                     val job = scope.launch {
-                        delay(1800L)
+                        delay(2000L)
                         if (!moved) {
                             holdFired = true
                             haptic.performHapticFeedback(HapticFeedbackType.LongPress)
@@ -598,14 +902,24 @@ fun MediaTopBar(
     ) {
         Surface(
             shape = RoundedCornerShape(radius),
-            color = Color(0xFF111624).copy(alpha = settings.barAlpha),
+            color = Color(0xFF0E1424).copy(alpha = settings.barAlpha),
+            shadowElevation = 10.dp,
             modifier = Modifier
                 .fillMaxWidth()
-                .border(1.dp, accent.copy(alpha = 0.25f), RoundedCornerShape(radius))
+                .border(1.dp, accent.copy(alpha = 0.34f), RoundedCornerShape(radius))
                 .testTag("media_top_bar")
         ) {
             Column(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(
+                                accent.copy(alpha = 0.08f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 Row(
@@ -839,7 +1153,7 @@ fun MediaTopBar(
                     }
                     Spacer(Modifier.width(6.dp))
                     Text(
-                        text = "$counterLabel · ↓ Liste",
+                        text = if (isListLevel) "$counterLabel · ↑ Zurück · ↓ Editor" else "$counterLabel · ↓ Liste",
                         style = MaterialTheme.typography.labelSmall,
                         color = accent,
                         fontFamily = JetBrainsMonoFamily
