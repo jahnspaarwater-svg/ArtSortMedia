@@ -124,7 +124,6 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.ui.components.studioSwipeDownToClose
-import com.example.ui.components.studioSwipeDownToClose
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
 import com.example.data.CollectionWithCount

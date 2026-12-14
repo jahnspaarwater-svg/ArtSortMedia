@@ -253,14 +253,6 @@ data class DragDropUndoAction(
     val summary: String
 )
 
-data class DragDropUndoAction(
-    val id: Long = System.nanoTime(),
-    val medium: MediaFileEntity,
-    val playlist: MediaCollectionEntity,
-    val moveMode: Boolean,
-    val summary: String
-)
-
 class SwipeDeckViewModel(application: Application) : AndroidViewModel(application) {
 
     private val database = SwipeDeckDatabase.getInstance(application)
@@ -272,9 +264,6 @@ class SwipeDeckViewModel(application: Application) : AndroidViewModel(applicatio
     private val stageFlow = MutableStateFlow(HybridStageState())
     private var returnTargetBeforeAudioList = StageReturnTarget()
     private var returnTargetBeforeNowPlaying = StageReturnTarget()
-
-    private val _pendingDragDropUndo = MutableStateFlow<DragDropUndoAction?>(null)
-    val pendingDragDropUndo: StateFlow<DragDropUndoAction?> = _pendingDragDropUndo.asStateFlow()
 
     private val _pendingDragDropUndo = MutableStateFlow<DragDropUndoAction?>(null)
     val pendingDragDropUndo: StateFlow<DragDropUndoAction?> = _pendingDragDropUndo.asStateFlow()

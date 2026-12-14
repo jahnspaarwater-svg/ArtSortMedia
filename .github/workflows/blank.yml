@@ -17,11 +17,20 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
+      - name: Android SDK einrichten
+        uses: android-actions/setup-android@v3
+
+      - name: Debug-Keystore wiederherstellen
+        run: |
+          if [ -f debug.keystore.base64 ] && [ ! -f debug.keystore ]; then
+            base64 -d debug.keystore.base64 > debug.keystore
+          fi
+
       - name: Ausführungsrechte für Gradle setzen
         run: chmod +x gradlew
 
       - name: Debug-APK bauen
-        run: ./gradlew assembleDebug
+        run: ./gradlew assembleDebug --no-daemon
 
       - name: APK zum Download bereitstellen
         uses: actions/upload-artifact@v4
