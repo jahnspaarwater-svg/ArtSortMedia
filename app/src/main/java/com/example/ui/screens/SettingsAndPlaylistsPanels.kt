@@ -175,6 +175,17 @@ fun SettingsScreen(
             )
         )
     }
+    var proMode by remember(anchor) {
+        mutableStateOf(
+            anchor in setOf(
+                SettingsAnchor.CAPTURE_HUB,
+                SettingsAnchor.CONTEXT_MENU,
+                SettingsAnchor.CONVERTER_CAD,
+                SettingsAnchor.PERFORMANCE,
+                SettingsAnchor.FILE_MANAGER
+            )
+        )
+    }
     val allSectionKeys = remember {
         listOf(
             "sec_appearance",
