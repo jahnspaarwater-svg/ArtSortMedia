@@ -1,0 +1,30 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Code laden
+        uses: actions/checkout@v4
+
+      - name: Java einrichten
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Ausführungsrechte für Gradle setzen
+        run: chmod +x gradlew
+
+      - name: Debug-APK bauen
+        run: ./gradlew assembleDebug
+
+      - name: APK zum Download bereitstellen
+        uses: actions/upload-artifact@v4
+        with:
+          name: meine-app-apk
+          path: app/build/outputs/apk/debug/*.apk
